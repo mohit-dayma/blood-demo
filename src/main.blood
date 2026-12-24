@@ -1,0 +1,185 @@
+namespace hemocosm;
+
+// ============================================================================
+// Native CLI: HD Relativistic Black-Hole Renderer + Multi-Core Benchmark Suite
+// ============================================================================
+
+fn write_ppm(path: str, fb: [u32], width: u64, height: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(width * height * 3u64 + 32u64)
+    out.push_str("P6\n")
+    out.push_u64(width)
+    out.push_str(" ")
+    out.push_u64(height)
+    out.push_str("\n255\n")
+    let n = width * height
+    let i: u64 = 0u64
+    while i < n {
+        let p = fb[i]
+        out.push_byte((p & 255u32).to_u8())
+        out.push_byte(((p >> 8u32) & 255u32).to_u8())
+        out.push_byte(((p >> 16u32) & 255u32).to_u8())
+        i = i + 1u64
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn fmt_ms_x100(ns: u64) -> str {
+    let whole = ns / 1000000u64
+    let frac = (ns % 1000000u64) / 10000u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, TelemetryQuiet } {
+        let _ = try {
+            let args = std.os.args()
+            let do_render = args.len() > 0u64 && args[0u64] == "render"
+            let threads = std.tasks.Tasks.width()
+
+            if do_render {
+                let w: SimWidth = 1280u64
+                let h: SimHeight = 720u64
+                let fb = Vec.with_capacity<u32>(w * h)
+                let i: u64 = 0u64
+                while i < w * h {
+                    fb.push(0u32)
+                    i = i + 1u64
+                }
+                let swarm = create_star_swarm(65536u64, 42u32)
+                let t_sim: u64 = 0u64
+                while t_sim < 40u64 {
+                    let _ = step_stars_soa(
+                        mut swarm,
+                        0.016f32, (t_sim.to_f32()) * 0.016f32, 0.92f32, 1.0f32, 0u32, 0.0f32,
+                    )
+                    t_sim = t_sim + 1u64
+                }
+                let cam = Camera {
+                    yaw: 0.42f32,
+                    pitch: 0.21f32,
+                    dist: 10.6f32,
+                    time: 1.4f32,
+                    spin: 0.92f32,
+                    mass: 1.0f32,
+                    mode: 0u32,
+                    steps: 96u64,
+                }
+                let t0 = std.perf.now_ns()
+                let sl = fb.slice_mut(0u64, w * h)
+                let _ = render_frame_parallel(mut sl, w, h, cam)
+                let drawn = splat_stars_soa(swarm, mut sl, w, h, cam)
+                let dt_ns = std.perf.now_ns() - t0
+                let out_path = if args.len() > 1u64 { args[1u64] } else { "render.ppm" }
+                write_ppm(out_path, fb.view_of(), w, h)?
+                println_out("Rendered 1280x720 HD Gargantua + 65,536 SoA stars (${drawn} visible) in ${fmt_ms_x100(dt_ns)} ms on ${threads} threads -> ${out_path}")?
+            } else {
+                // ========================================================
+                // BENCHMARK SUITE (matched 1:1 with C, Rust, Node, Python)
+                // ========================================================
+                let bw: SimWidth = 640u64
+                let bh: SimHeight = 360u64
+                let frames: u64 = 20u64
+                let steps: u64 = 48u64
+
+                let fb = Vec.with_capacity<u32>(bw * bh)
+                let k: u64 = 0u64
+                while k < bw * bh {
+                    fb.push(0u32)
+                    k = k + 1u64
+                }
+                let cam = Camera {
+                    yaw: 0.38f32,
+                    pitch: 0.22f32,
+                    dist: 11.2f32,
+                    time: 1.2f32,
+                    spin: 0.90f32,
+                    mass: 1.0f32,
+                    mode: 0u32,
+                    steps,
+                }
+
+                // Warmup
+                let sl_w = fb.slice_mut(0u64, bw * bh)
+                let _ = render_band_simd(mut sl_w, bw, bh, 0u64, cam)
+
+                // 1. Single-threaded SIMD raymarcher (20 frames of 640x360x48)
+                let t1 = std.perf.now_ns()
+                let f1: u64 = 0u64
+                while f1 < frames {
+                    let c = Camera {
+                        yaw: cam.yaw + (f1.to_f32()) * 0.03f32,
+                        pitch: cam.pitch,
+                        dist: cam.dist,
+                        time: cam.time + (f1.to_f32()) * 0.05f32,
+                        spin: cam.spin,
+                        mass: cam.mass,
+                        mode: 0u32,
+                        steps,
+                    }
+                    let sl = fb.slice_mut(0u64, bw * bh)
+                    let _ = render_band_simd(mut sl, bw, bh, 0u64, c)
+                    f1 = f1 + 1u64
+                }
+                let st_ray_ns = std.perf.now_ns() - t1
+                let chk_st = frame_checksum(fb.view_of())
+
+                // 2. Multi-threaded structured concurrency raymarcher (par_for_chunks_mut)
+                let t2 = std.perf.now_ns()
+                let f2: u64 = 0u64
+                while f2 < frames {
+                    let c = Camera {
+                        yaw: cam.yaw + (f2.to_f32()) * 0.03f32,
+                        pitch: cam.pitch,
+                        dist: cam.dist,
+                        time: cam.time + (f2.to_f32()) * 0.05f32,
+                        spin: cam.spin,
+                        mass: cam.mass,
+                        mode: 0u32,
+                        steps,
+                    }
+                    let sl = fb.slice_mut(0u64, bw * bh)
+                    let _ = render_frame_parallel(mut sl, bw, bh, c)
+                    f2 = f2 + 1u64
+                }
+                let mt_ray_ns = std.perf.now_ns() - t2
+                let chk_mt = frame_checksum(fb.view_of())
+
+                // 3. 65,536-star @derive(std.SoA) SIMD physics benchmark (100 ticks = 6.55M star updates)
+                let n_stars: u64 = 65536u64
+                let ticks: u64 = 100u64
+                let swarm = create_star_swarm(n_stars, 42u32)
+                let t3 = std.perf.now_ns()
+                let tk: u64 = 0u64
+                while tk < ticks {
+                    let _ = step_stars_soa(
+                        mut swarm,
+                        0.016f32, (tk.to_f32()) * 0.016f32, 0.90f32, 1.0f32, 0u32, 0.0f32,
+                    )
+                    tk = tk + 1u64
+                }
+                let star_ns = std.perf.now_ns() - t3
+                let cols = swarm.view_of()
+                let star_sum = (cols.x[0u64] + cols.x[1024u64] + cols.x[32768u64] + cols.z[65535u64])
+
+                println_out("=== HEMOCOSM Blood Native Benchmark (zero unsafe, zero GC, zero hot allocs) ===")?
+                println_out("THREADS=${threads}")?
+                println_out("RAY_1T_MS=${fmt_ms_x100(st_ray_ns)}  (20 frames x 640x360 x 48 GR steps = 221.18M geodesic steps, chk=${chk_st})")?
+                println_out("RAY_MT_MS=${fmt_ms_x100(mt_ray_ns)}  (${threads} threads, chk=${chk_mt})")?
+                println_out("STARS_MS=${fmt_ms_x100(star_ns)}   (65,536 SoA stars x 100 ticks = 6.55M SIMD updates, sample=${star_sum})")?
+            }
+        } catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+}

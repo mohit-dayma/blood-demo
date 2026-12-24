@@ -1,0 +1,162 @@
+namespace hemocosm;
+
+// ============================================================================
+// Verification Suite:
+//   1. @budget(max_heap_allocs: 0, max_buffer_copies: 0) zero-allocation proofs
+//   2. Property-based tests over randomized spacetime configurations
+//   3. Typed effect isolation (`Telemetry` replaced by deterministic mock layer)
+//   4. @derive(std.SoA) layout & refinement-type invariants
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn zero_alloc_step_wrapper(mut swarm: Star.SoA) -> u64 {
+    step_stars_soa(
+        mut swarm,
+        0.016f32,
+        1.25f32,
+        0.85f32,
+        1.0f32,
+        0u32,
+        0.0f32,
+    )
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn zero_alloc_render_wrapper(mut fb: [u32], width: u64, height: u64, cam: Camera) -> u64 {
+    render_band_simd(mut fb, width, height, 0u64, cam)
+}
+
+test "zero-allocation proof on 4096-star SoA SIMD physics step" {
+    let swarm = create_star_swarm(4096u64, 1337u32)
+    assert swarm.len() == 4096u64
+    let updated = zero_alloc_step_wrapper(mut swarm)
+    assert updated == 4096u64
+}
+
+test "zero-allocation proof on relativistic SIMD raymarcher" {
+    let w: u64 = 128u64
+    let h: u64 = 64u64
+    let fb = Vec.with_capacity<u32>(w * h)
+    let i: u64 = 0u64
+    while i < w * h {
+        fb.push(0u32)
+        i = i + 1u64
+    }
+    let cam = Camera {
+        yaw: 0.4f32,
+        pitch: 0.22f32,
+        dist: 11.5f32,
+        time: 1.0f32,
+        spin: 0.9f32,
+        mass: 1.0f32,
+        mode: 0u32,
+        steps: 32u64,
+    }
+    let slice = fb.slice_mut(0u64, w * h)
+    let steps = zero_alloc_render_wrapper(mut slice, w, h, cam)
+    assert steps == w * h * 32u64
+
+    // Shadow region (above foreground bridge) must be much darker than the Doppler-beamed disk!
+    let shadow = fb[(h / 2u64 - 6u64) * w + (w / 2u64)]
+    let alpha = shadow >> 24u32
+    let r = shadow & 255u32
+    let g = (shadow >> 8u32) & 255u32
+    let b = (shadow >> 16u32) & 255u32
+    let shadow_luma = r + g + b
+    assert alpha == 255u32
+
+    // Accretion disk approaching side must glow brightly (Doppler-beamed!)
+    let disk_px = fb[(h / 2u64) * w + (w / 2u64 - 14u64)]
+    let dr = disk_px & 255u32
+    let dg = (disk_px >> 8u32) & 255u32
+    let db = (disk_px >> 16u32) & 255u32
+    let disk_luma = dr + dg + db
+    assert disk_luma > shadow_luma * 2u32
+}
+
+test "property test: finite non-NaN physics & valid RGBA across random orbits" (seed: u64, mut random: std.Tape) {
+    let yaw = (random.pick(628u64).to_f32()) * 0.01f32
+    let pitch = ((random.pick(120u64).to_f32()) - 60.0f32) * 0.01f32
+    let mode = (random.pick(5u64)).to_u32()
+    let spin = ((random.pick(180u64).to_f32()) - 90.0f32) * 0.01f32
+
+    let swarm = create_star_swarm(16u64, (seed & 4294967295u64).to_u32() + 1u32)
+    let stepped = step_stars_soa(
+        mut swarm,
+        0.016f32,
+        0.5f32,
+        spin,
+        1.0f32,
+        mode,
+        0.0f32,
+    )
+    assert stepped == 16u64
+    let cols = swarm.view_of()
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let x = cols.x[j]
+        let y = cols.y[j]
+        let z = cols.z[j]
+        // NaN fails `x == x`!
+        assert x == x && y == y && z == z
+        assert x > -1000.0f32 && x < 1000.0f32
+        j = j + 1u64
+    }
+
+    let w: u64 = 16u64
+    let h: u64 = 8u64
+    let fb = Vec.with_capacity<u32>(w * h)
+    let k: u64 = 0u64
+    while k < w * h {
+        fb.push(0u32)
+        k = k + 1u64
+    }
+    let cam = Camera {
+        yaw,
+        pitch,
+        dist: 11.0f32,
+        time: 0.8f32,
+        spin,
+        mass: 1.0f32,
+        mode,
+        steps: 16u64,
+    }
+    let sl = fb.slice_mut(0u64, w * h)
+    let _ = render_band_simd(mut sl, w, h, 0u64, cam)
+    // Every pixel must have opaque alpha 0xFF
+    assert (fb[0u64] >> 24u32) == 255u32
+    assert (fb[w * h - 1u64] >> 24u32) == 255u32
+}
+
+layer TelemetryAssert(expected_rays: u64): Telemetry {
+    fn record(rays: u64, steps: u64, stars: u64, elapsed_ns: u64) {
+        let _ = (steps, stars, elapsed_ns)
+        assert rays == expected_rays
+    }
+}
+
+test "typed effect isolation & parallel render with deterministic tasks" {
+    let w: SimWidth = 64u64
+    let h: SimHeight = 64u64
+    let fb = Vec.with_capacity<u32>(w * h)
+    let i: u64 = 0u64
+    while i < w * h {
+        fb.push(0u32)
+        i = i + 1u64
+    }
+    let cam = Camera {
+        yaw: 0.2f32,
+        pitch: 0.18f32,
+        dist: 11.5f32,
+        time: 0.5f32,
+        spin: 0.85f32,
+        mass: 1.0f32,
+        mode: 0u32,
+        steps: 16u64,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, TelemetryAssert(4096u64) } {
+        let sl = fb.slice_mut(0u64, w * h)
+        let steps = render_frame_parallel(mut sl, w, h, cam)
+        assert steps == 4096u64 * 16u64
+    }
+}

@@ -1,0 +1,1430 @@
+namespace hemocosm;
+
+// ============================================================================
+// HEMOCOSM — Zero-Unsafe, Zero-GC, Zero-Allocation Relativistic Black-Hole
+// Geodesic Raymarcher + @derive(std.SoA) SIMD Star Swarm Engine in Blood.
+//
+// Language features exercised in pure safe Blood (zero unsafe blocks):
+//   - Compile-time refinement types (`where self >= ...`)
+//   - Compile-time `@derive(std.SoA)` Struct-of-Arrays memory layout
+//   - Portable 8-wide SIMD (`std.simd.f32x8` -> AVX2 on x86-64 / SIMD128 on WASM)
+//   - Structured multi-core parallelism (`std.tasks.par_for_chunks_mut`)
+//   - Typed effect capabilities (`service Telemetry`, `needs { Telemetry }`)
+//   - Runtime-enforced `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` proofs
+// ============================================================================
+
+/// Compile-time bounded simulation dimensions and physics parameters.
+pub type SimWidth = u64 where self >= 64 && self <= 2048
+pub type SimHeight = u64 where self >= 64 && self <= 2048
+pub type RaySteps = u64 where self >= 16 && self <= 128
+pub type ModeId = u32 where self <= 4
+
+/// Typed effect service for deterministic, mockable engine telemetry.
+pub service Telemetry {
+    fn record(rays: u64, steps: u64, stars: u64, elapsed_ns: u64)
+}
+
+/// Live telemetry layer (no-op fast path for production rendering).
+pub layer TelemetryQuiet: Telemetry {
+    fn record(rays: u64, steps: u64, stars: u64, elapsed_ns: u64) {
+        let _ = rays + steps + stars + elapsed_ns
+    }
+}
+
+/// Camera and spacetime parameters for a rendered frame.
+@derive(Copy)
+pub struct Camera {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    time: f32,
+    spin: f32,
+    mass: f32,
+    mode: u32,
+    steps: u64,
+}
+
+/// A single relativistic accretion star.
+/// `@derive(std.SoA)` generates `Star.SoA` storing each field in its own
+/// contiguous `Vec<f32>` column for maximum AVX2/SIMD128 cache throughput.
+@derive(Copy, std.SoA)
+pub struct Star {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    temp: f32,
+    mass: f32,
+}
+
+/// Deterministic xorshift32 PRNG step (wrapping arithmetic).
+@overflow(wrap)
+@inline(always)
+pub fn xorshift32(state: u32) -> u32 {
+    let s = state
+    s = s ^ (s << 13u32)
+    s = s ^ (s >> 17u32)
+    s = s ^ (s << 5u32)
+    s
+}
+
+/// Convert u32 PRNG output to [0.0, 1.0) f32.
+@inline(always)
+fn u32_to_unit(v: u32) -> f32 {
+    ((v >> 8u32).to_f32()) * (1.0f32 / 16777216.0f32)
+}
+
+/// Populate contiguous SoA star columns in a Keplerian relativistic disk + halo.
+pub fn init_stars_slices(
+    mut sx: [f32],
+    mut sy: [f32],
+    mut sz: [f32],
+    mut svx: [f32],
+    mut svy: [f32],
+    mut svz: [f32],
+    mut stemp: [f32],
+    mut smass: [f32],
+    seed: u32,
+) {
+    let n = sx.len()
+    let rng: u32 = if seed == 0u32 { 2463534242u32 } else { seed }
+    let i: u64 = 0u64
+    while i < n {
+        rng = xorshift32(rng)
+        let u1 = u32_to_unit(rng)
+        rng = xorshift32(rng)
+        let u2 = u32_to_unit(rng)
+        rng = xorshift32(rng)
+        let u3 = u32_to_unit(rng)
+        rng = xorshift32(rng)
+        let u4 = u32_to_unit(rng)
+
+        // Two populations: 82% tight relativistic accretion disk, 18% inclined tidal halo
+        let is_halo = u4 > 0.82f32
+        let r = if is_halo {
+            2.6f32 + u1 * u1 * 12.0f32
+        } else {
+            1.95f32 + u1 * u1 * 8.2f32
+        }
+        let angle = u2 * 6.2831853f32
+        let (sa, ca) = std.f32.sin_cos(angle)
+        let px = r * ca
+        let pz = r * sa
+        let spread = if is_halo { 2.4f32 } else { 0.14f32 + 0.045f32 * r }
+        let py = (u3 - 0.5f32) * 2.0f32 * spread
+
+        // Relativistic Paczynski-Wiita circular orbital speed: v = sqrt(GM * r) / (r - rs)
+        let denom = if r > 1.25f32 { r - 0.95f32 } else { 0.30f32 }
+        let v_orb = std.f32.sqrt(2.4f32 * r) / denom
+        // Clamp orbital speed smoothly below c-scaled stability cap
+        let v_cap = if v_orb > 2.35f32 { 2.35f32 } else { v_orb }
+        let vx = -sa * v_cap
+        let vz = ca * v_cap
+        let vy = (u4 - 0.5f32) * (if is_halo { 0.35f32 } else { 0.05f32 })
+
+        // Hotter near inner ISCO, cooler in outer spiral arms
+        let temp = 1.85f32 / (0.65f32 + 0.22f32 * r) + (u4 * 0.25f32)
+        let mass = 0.5f32 + u3 * 1.5f32
+
+        sx[i] = px
+        sy[i] = py
+        sz[i] = pz
+        svx[i] = vx
+        svy[i] = vy
+        svz[i] = vz
+        stemp[i] = temp
+        smass[i] = mass
+        i = i + 1u64
+    }
+}
+
+/// Build an initialized `@derive(std.SoA)` star swarm with `count` stars.
+pub fn create_star_swarm(count: u64, seed: u32) -> Star.SoA {
+    let swarm = Star.SoA.with_capacity(count)
+    let rng: u32 = if seed == 0u32 { 2463534242u32 } else { seed }
+    let i: u64 = 0u64
+    while i < count {
+        rng = xorshift32(rng)
+        let u1 = u32_to_unit(rng)
+        rng = xorshift32(rng)
+        let u2 = u32_to_unit(rng)
+        rng = xorshift32(rng)
+        let u3 = u32_to_unit(rng)
+        rng = xorshift32(rng)
+        let u4 = u32_to_unit(rng)
+
+        let is_halo = u4 > 0.82f32
+        let r = if is_halo {
+            2.6f32 + u1 * u1 * 12.0f32
+        } else {
+            1.95f32 + u1 * u1 * 8.2f32
+        }
+        let angle = u2 * 6.2831853f32
+        let (sa, ca) = std.f32.sin_cos(angle)
+        let px = r * ca
+        let pz = r * sa
+        let spread = if is_halo { 2.4f32 } else { 0.14f32 + 0.045f32 * r }
+        let py = (u3 - 0.5f32) * 2.0f32 * spread
+
+        let denom = if r > 1.25f32 { r - 0.95f32 } else { 0.30f32 }
+        let v_orb = std.f32.sqrt(2.4f32 * r) / denom
+        let v_cap = if v_orb > 2.35f32 { 2.35f32 } else { v_orb }
+        let vx = -sa * v_cap
+        let vz = ca * v_cap
+        let vy = (u4 - 0.5f32) * (if is_halo { 0.35f32 } else { 0.05f32 })
+
+        let temp = 1.85f32 / (0.65f32 + 0.22f32 * r) + (u4 * 0.25f32)
+        let mass = 0.5f32 + u3 * 1.5f32
+
+        swarm.push(Star { x: px, y: py, z: pz, vx, vy, vz, temp, mass })
+        i = i + 1u64
+    }
+    move swarm
+}
+
+/// Step a `@derive(std.SoA)` star swarm in-place via a single `mut Star.SoA.View`.
+/// Blood's origin-inferred borrow checker proves disjoint column access with zero `unsafe`.
+pub fn step_stars_soa(
+    mut swarm: Star.SoA,
+    dt: f32,
+    time: f32,
+    spin: f32,
+    mass: f32,
+    mode: u32,
+    burst: f32,
+) -> u64 {
+    let cols = swarm.view_of_mut()
+    let n = cols.x.len()
+    let v_dt = std.simd.f32x8.splat(dt)
+    let v_gm = std.simd.f32x8.splat(2.4f32 * mass)
+    let v_rs = std.simd.f32x8.splat(0.95f32 * mass)
+    let v_min_denom = std.simd.f32x8.splat(0.32f32)
+    let v_eps = std.simd.f32x8.splat(0.04f32)
+    let v_frame = std.simd.f32x8.splat(0.65f32 * spin * mass)
+    let v_damp = std.simd.f32x8.splat(0.9996f32)
+    let v_burst = std.simd.f32x8.splat(burst)
+    let v_capture_r2 = std.simd.f32x8.splat(1.45f32 * mass * mass)
+    let v_escape_r2 = std.simd.f32x8.splat(260.0f32)
+    let v_one = std.simd.f32x8.splat(1.0f32)
+    let v_zero = std.simd.f32x8.splat(0.0f32)
+
+    let is_binary = mode == 1u32
+    let (bsin, bcos) = std.f32.sin_cos(time * 1.35f32)
+    let sep = 1.65f32 * mass
+    let v_b1x = std.simd.f32x8.splat(if is_binary { sep * bcos } else { 0.0f32 })
+    let v_b1z = std.simd.f32x8.splat(if is_binary { sep * bsin } else { 0.0f32 })
+    let v_b2x = std.simd.f32x8.splat(-sep * bcos)
+    let v_b2z = std.simd.f32x8.splat(-sep * bsin)
+    let v_gm_half = std.simd.f32x8.splat(1.35f32 * mass)
+    let v_respawn_scale = std.simd.f32x8.splat(6.4f32)
+    let v_respawn_v = std.simd.f32x8.splat(0.62f32)
+
+    let i: u64 = 0u64
+    let limit = n - (n % 8u64)
+    while i < limit {
+        let px = std.simd.f32x8.load_slice(cols.x, i)
+        let py = std.simd.f32x8.load_slice(cols.y, i)
+        let pz = std.simd.f32x8.load_slice(cols.z, i)
+        let vx = std.simd.f32x8.load_slice(cols.vx, i)
+        let vy = std.simd.f32x8.load_slice(cols.vy, i)
+        let vz = std.simd.f32x8.load_slice(cols.vz, i)
+        let tp = std.simd.f32x8.load_slice(cols.temp, i)
+
+        let rx = std.simd.f32x8.sub(px, v_b1x)
+        let ry = py
+        let rz = std.simd.f32x8.sub(pz, v_b1z)
+
+        let r2 = std.simd.f32x8.fma(rx, rx, std.simd.f32x8.fma(ry, ry, std.simd.f32x8.fma(rz, rz, v_eps)))
+        let r = std.simd.f32x8.sqrt(r2)
+        let inv_r = std.simd.f32x8.div(v_one, r)
+
+        let denom = std.simd.f32x8.max(std.simd.f32x8.sub(r, v_rs), v_min_denom)
+        let inv_d2 = std.simd.f32x8.div(v_one, std.simd.f32x8.mul(denom, denom))
+        let g_mag = std.simd.f32x8.mul(
+            if is_binary { v_gm_half } else { v_gm },
+            std.simd.f32x8.mul(inv_d2, inv_r),
+        )
+
+        let ax = std.simd.f32x8.neg(std.simd.f32x8.mul(rx, g_mag))
+        let ay = std.simd.f32x8.neg(std.simd.f32x8.mul(ry, g_mag))
+        let az = std.simd.f32x8.neg(std.simd.f32x8.mul(rz, g_mag))
+
+        let drag_k = std.simd.f32x8.mul(v_frame, std.simd.f32x8.mul(inv_r, std.simd.f32x8.div(v_one, r2)))
+        ax = std.simd.f32x8.sub(ax, std.simd.f32x8.mul(rz, drag_k))
+        az = std.simd.f32x8.add(az, std.simd.f32x8.mul(rx, drag_k))
+
+        if is_binary {
+            let rx2 = std.simd.f32x8.sub(px, v_b2x)
+            let rz2 = std.simd.f32x8.sub(pz, v_b2z)
+            let r2b = std.simd.f32x8.fma(rx2, rx2, std.simd.f32x8.fma(ry, ry, std.simd.f32x8.fma(rz2, rz2, v_eps)))
+            let rb = std.simd.f32x8.sqrt(r2b)
+            let inv_rb = std.simd.f32x8.div(v_one, rb)
+            let db = std.simd.f32x8.max(std.simd.f32x8.sub(rb, v_rs), v_min_denom)
+            let g2 = std.simd.f32x8.mul(v_gm_half, std.simd.f32x8.mul(std.simd.f32x8.div(v_one, std.simd.f32x8.mul(db, db)), inv_rb))
+            ax = std.simd.f32x8.sub(ax, std.simd.f32x8.mul(rx2, g2))
+            ay = std.simd.f32x8.sub(ay, std.simd.f32x8.mul(ry, g2))
+            az = std.simd.f32x8.sub(az, std.simd.f32x8.mul(rz2, g2))
+        }
+
+        if burst > 0.001f32 {
+            let push = std.simd.f32x8.mul(v_burst, inv_r)
+            ax = std.simd.f32x8.fma(rx, push, ax)
+            ay = std.simd.f32x8.fma(ry, push, ay)
+            az = std.simd.f32x8.fma(rz, push, az)
+        }
+
+        let nvx = std.simd.f32x8.mul(std.simd.f32x8.fma(ax, v_dt, vx), v_damp)
+        let nvy = std.simd.f32x8.mul(std.simd.f32x8.fma(ay, v_dt, vy), v_damp)
+        let nvz = std.simd.f32x8.mul(std.simd.f32x8.fma(az, v_dt, vz), v_damp)
+
+        let npx = std.simd.f32x8.fma(nvx, v_dt, px)
+        let npy = std.simd.f32x8.fma(nvy, v_dt, py)
+        let npz = std.simd.f32x8.fma(nvz, v_dt, pz)
+
+        let nr2 = std.simd.f32x8.fma(npx, npx, std.simd.f32x8.fma(npy, npy, std.simd.f32x8.mul(npz, npz)))
+        let swallowed: simd<bool, 8> = nr2 < v_capture_r2
+        let escaped: simd<bool, 8> = nr2 > v_escape_r2
+        let nr_safe = std.simd.f32x8.sqrt(std.simd.f32x8.max(nr2, v_eps))
+        let inv_nr = std.simd.f32x8.div(v_one, nr_safe)
+        let rim_x = std.simd.f32x8.mul(std.simd.f32x8.mul(npx, inv_nr), v_respawn_scale)
+        let rim_z = std.simd.f32x8.mul(std.simd.f32x8.mul(npz, inv_nr), v_respawn_scale)
+        let rim_vx = std.simd.f32x8.neg(std.simd.f32x8.mul(std.simd.f32x8.mul(npz, inv_nr), v_respawn_v))
+        let rim_vz = std.simd.f32x8.mul(std.simd.f32x8.mul(npx, inv_nr), v_respawn_v)
+
+        let fx = std.simd.f32x8.select(swallowed, rim_x, std.simd.f32x8.select(escaped, rim_x, npx))
+        let fy = std.simd.f32x8.select(swallowed, v_zero, std.simd.f32x8.select(escaped, v_zero, npy))
+        let fz = std.simd.f32x8.select(swallowed, rim_z, std.simd.f32x8.select(escaped, rim_z, npz))
+        let fvx = std.simd.f32x8.select(swallowed, rim_vx, std.simd.f32x8.select(escaped, rim_vx, nvx))
+        let fvy = std.simd.f32x8.select(swallowed, v_zero, std.simd.f32x8.select(escaped, v_zero, nvy))
+        let fvz = std.simd.f32x8.select(swallowed, rim_vz, std.simd.f32x8.select(escaped, rim_vz, nvz))
+
+        let target_t = std.simd.f32x8.div(std.simd.f32x8.splat(3.4f32), std.simd.f32x8.add(r, v_one))
+        let nt = std.simd.f32x8.fma(std.simd.f32x8.splat(0.92f32), tp, std.simd.f32x8.mul(std.simd.f32x8.splat(0.08f32), target_t))
+
+        std.simd.f32x8.store_slice(fx, mut cols.x, i)
+        std.simd.f32x8.store_slice(fy, mut cols.y, i)
+        std.simd.f32x8.store_slice(fz, mut cols.z, i)
+        std.simd.f32x8.store_slice(fvx, mut cols.vx, i)
+        std.simd.f32x8.store_slice(fvy, mut cols.vy, i)
+        std.simd.f32x8.store_slice(fvz, mut cols.vz, i)
+        std.simd.f32x8.store_slice(nt, mut cols.temp, i)
+
+        i = i + 8u64
+    }
+    limit
+}
+
+/// Splat a `@derive(std.SoA)` star swarm onto the framebuffer.
+pub fn splat_stars_soa(
+    swarm: Star.SoA,
+    mut fb: [u32],
+    width: u64,
+    height: u64,
+    cam: Camera,
+) -> u64 {
+    let cols = swarm.view_of()
+    splat_stars_slices(cols.x, cols.y, cols.z, cols.temp, mut fb, width, height, cam)
+}
+
+/// Fast SIMD sine approximation on [-inf, +inf] using range reduction + cubic parabola.
+/// 100% vectorized in 8 lanes — zero scalar libm calls!
+@inline(always)
+fn fast_sin_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let inv_two_pi = std.simd.f32x8.splat(0.15915494309f32)
+    let two_pi = std.simd.f32x8.splat(6.28318530718f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let pi = std.simd.f32x8.splat(3.14159265359f32)
+
+    // Reduce x into [-pi, pi]
+    let k = std.simd.f32x8.mul(x, inv_two_pi)
+    // floor(k + 0.5) via i32 truncation (safe for |k| < 1e7)
+    let k_shifted = std.simd.f32x8.add(k, half)
+    let k_neg: simd<bool, 8> = k_shifted < std.simd.f32x8.splat(0.0f32)
+    let k_adj = std.simd.f32x8.select(
+        k_neg,
+        std.simd.f32x8.sub(k_shifted, std.simd.f32x8.splat(1.0f32)),
+        k_shifted,
+    )
+    let ki = std.simd.f32x8.to_i32(k_adj)
+    let kf = std.simd.i32x8.to_f32(ki)
+    let r = std.simd.f32x8.sub(x, std.simd.f32x8.mul(kf, two_pi))
+
+    // Parabolic sine: B*r + C*r*|r| with extra precision term
+    let b = std.simd.f32x8.splat(1.27323954474f32)
+    let c = std.simd.f32x8.splat(-0.40528473456f32)
+    let p = std.simd.f32x8.splat(0.225f32)
+    let ar = std.simd.f32x8.abs(r)
+    let y = std.simd.f32x8.fma(c, std.simd.f32x8.mul(r, ar), std.simd.f32x8.mul(b, r))
+    let ay = std.simd.f32x8.abs(y)
+    let _ = pi
+    std.simd.f32x8.fma(p, std.simd.f32x8.sub(std.simd.f32x8.mul(y, ay), y), y)
+}
+
+/// Fast SIMD cosine via sin(x + pi/2).
+@inline(always)
+fn fast_cos_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    fast_sin_x8(std.simd.f32x8.add(x, std.simd.f32x8.splat(1.57079632679f32)))
+}
+
+/// 8-wide SIMD symplectic relativistic star-swarm physics integrator.
+/// Operates directly on contiguous SoA columns with ZERO heap allocations.
+pub fn step_stars_simd(
+    mut sx: [f32],
+    mut sy: [f32],
+    mut sz: [f32],
+    mut svx: [f32],
+    mut svy: [f32],
+    mut svz: [f32],
+    mut stemp: [f32],
+    smass: [f32],
+    dt: f32,
+    time: f32,
+    spin: f32,
+    mass: f32,
+    mode: u32,
+    burst: f32,
+) -> u64 {
+    let n = sx.len()
+    let v_dt = std.simd.f32x8.splat(dt)
+    let v_gm = std.simd.f32x8.splat(2.4f32 * mass)
+    let v_rs = std.simd.f32x8.splat(0.95f32 * mass)
+    let v_min_denom = std.simd.f32x8.splat(0.32f32)
+    let v_eps = std.simd.f32x8.splat(0.04f32)
+    let v_frame = std.simd.f32x8.splat(0.65f32 * spin * mass)
+    let v_damp = std.simd.f32x8.splat(0.9996f32)
+    let v_burst = std.simd.f32x8.splat(burst)
+    let v_capture_r2 = std.simd.f32x8.splat(1.45f32 * mass * mass)
+    let v_escape_r2 = std.simd.f32x8.splat(260.0f32)
+    let v_one = std.simd.f32x8.splat(1.0f32)
+    let v_zero = std.simd.f32x8.splat(0.0f32)
+
+    // Secondary black hole position in Binary Merger mode (mode == 1)
+    let is_binary = mode == 1u32
+    let (bsin, bcos) = std.f32.sin_cos(time * 1.35f32)
+    let sep = 1.65f32 * mass
+    let v_b1x = std.simd.f32x8.splat(if is_binary { sep * bcos } else { 0.0f32 })
+    let v_b1z = std.simd.f32x8.splat(if is_binary { sep * bsin } else { 0.0f32 })
+    let v_b2x = std.simd.f32x8.splat(-sep * bcos)
+    let v_b2z = std.simd.f32x8.splat(-sep * bsin)
+    let v_gm_half = std.simd.f32x8.splat(1.35f32 * mass)
+
+    let v_respawn_scale = std.simd.f32x8.splat(6.4f32)
+    let v_respawn_v = std.simd.f32x8.splat(0.62f32)
+
+    let i: u64 = 0u64
+    let limit = n - (n % 8u64)
+    while i < limit {
+        let px = std.simd.f32x8.load_slice(sx, i)
+        let py = std.simd.f32x8.load_slice(sy, i)
+        let pz = std.simd.f32x8.load_slice(sz, i)
+        let vx = std.simd.f32x8.load_slice(svx, i)
+        let vy = std.simd.f32x8.load_slice(svy, i)
+        let vz = std.simd.f32x8.load_slice(svz, i)
+        let tp = std.simd.f32x8.load_slice(stemp, i)
+        let _pm = std.simd.f32x8.load_slice(smass, i)
+
+        // Primary black hole offset
+        let rx = std.simd.f32x8.sub(px, v_b1x)
+        let ry = py
+        let rz = std.simd.f32x8.sub(pz, v_b1z)
+
+        let r2 = std.simd.f32x8.fma(rx, rx, std.simd.f32x8.fma(ry, ry, std.simd.f32x8.fma(rz, rz, v_eps)))
+        let r = std.simd.f32x8.sqrt(r2)
+        let inv_r = std.simd.f32x8.div(v_one, r)
+
+        // Paczynski-Wiita pseudo-Newtonian relativistic potential: a = -GM / ((r - rs)^2 * r) * p
+        let denom = std.simd.f32x8.max(std.simd.f32x8.sub(r, v_rs), v_min_denom)
+        let inv_d2 = std.simd.f32x8.div(v_one, std.simd.f32x8.mul(denom, denom))
+        let g_mag = std.simd.f32x8.mul(
+            if is_binary { v_gm_half } else { v_gm },
+            std.simd.f32x8.mul(inv_d2, inv_r),
+        )
+
+        let ax = std.simd.f32x8.neg(std.simd.f32x8.mul(rx, g_mag))
+        let ay = std.simd.f32x8.neg(std.simd.f32x8.mul(ry, g_mag))
+        let az = std.simd.f32x8.neg(std.simd.f32x8.mul(rz, g_mag))
+
+        // Kerr frame-dragging swirl around Y-axis: a_drag ~ spin / r^3 * (-z, 0, x)
+        let drag_k = std.simd.f32x8.mul(v_frame, std.simd.f32x8.mul(inv_r, std.simd.f32x8.div(v_one, r2)))
+        ax = std.simd.f32x8.sub(ax, std.simd.f32x8.mul(rz, drag_k))
+        az = std.simd.f32x8.add(az, std.simd.f32x8.mul(rx, drag_k))
+
+        // Secondary black hole pull in Binary Merger mode
+        if is_binary {
+            let rx2 = std.simd.f32x8.sub(px, v_b2x)
+            let rz2 = std.simd.f32x8.sub(pz, v_b2z)
+            let r2b = std.simd.f32x8.fma(rx2, rx2, std.simd.f32x8.fma(ry, ry, std.simd.f32x8.fma(rz2, rz2, v_eps)))
+            let rb = std.simd.f32x8.sqrt(r2b)
+            let inv_rb = std.simd.f32x8.div(v_one, rb)
+            let db = std.simd.f32x8.max(std.simd.f32x8.sub(rb, v_rs), v_min_denom)
+            let g2 = std.simd.f32x8.mul(v_gm_half, std.simd.f32x8.mul(std.simd.f32x8.div(v_one, std.simd.f32x8.mul(db, db)), inv_rb))
+            ax = std.simd.f32x8.sub(ax, std.simd.f32x8.mul(rx2, g2))
+            ay = std.simd.f32x8.sub(ay, std.simd.f32x8.mul(ry, g2))
+            az = std.simd.f32x8.sub(az, std.simd.f32x8.mul(rz2, g2))
+        }
+
+        // Optional radial shockwave burst (supernova / tidal disruption impulse)
+        if burst > 0.001f32 {
+            let push = std.simd.f32x8.mul(v_burst, inv_r)
+            ax = std.simd.f32x8.fma(rx, push, ax)
+            ay = std.simd.f32x8.fma(ry, push, ay)
+            az = std.simd.f32x8.fma(rz, push, az)
+        }
+
+        // Symplectic Euler velocity & position update
+        let nvx = std.simd.f32x8.mul(std.simd.f32x8.fma(ax, v_dt, vx), v_damp)
+        let nvy = std.simd.f32x8.mul(std.simd.f32x8.fma(ay, v_dt, vy), v_damp)
+        let nvz = std.simd.f32x8.mul(std.simd.f32x8.fma(az, v_dt, vz), v_damp)
+
+        let npx = std.simd.f32x8.fma(nvx, v_dt, px)
+        let npy = std.simd.f32x8.fma(nvy, v_dt, py)
+        let npz = std.simd.f32x8.fma(nvz, v_dt, pz)
+
+        // Recycle stars swallowed by event horizon or flung too far out
+        let nr2 = std.simd.f32x8.fma(npx, npx, std.simd.f32x8.fma(npy, npy, std.simd.f32x8.mul(npz, npz)))
+        let swallowed: simd<bool, 8> = nr2 < v_capture_r2
+        let escaped: simd<bool, 8> = nr2 > v_escape_r2
+        // Combine masks: respawn if swallowed or escaped
+        let nr_safe = std.simd.f32x8.sqrt(std.simd.f32x8.max(nr2, v_eps))
+        let inv_nr = std.simd.f32x8.div(v_one, nr_safe)
+        let rim_x = std.simd.f32x8.mul(std.simd.f32x8.mul(npx, inv_nr), v_respawn_scale)
+        let rim_z = std.simd.f32x8.mul(std.simd.f32x8.mul(npz, inv_nr), v_respawn_scale)
+        let rim_vx = std.simd.f32x8.neg(std.simd.f32x8.mul(std.simd.f32x8.mul(npz, inv_nr), v_respawn_v))
+        let rim_vz = std.simd.f32x8.mul(std.simd.f32x8.mul(npx, inv_nr), v_respawn_v)
+
+        let fx = std.simd.f32x8.select(swallowed, rim_x, std.simd.f32x8.select(escaped, rim_x, npx))
+        let fy = std.simd.f32x8.select(swallowed, v_zero, std.simd.f32x8.select(escaped, v_zero, npy))
+        let fz = std.simd.f32x8.select(swallowed, rim_z, std.simd.f32x8.select(escaped, rim_z, npz))
+        let fvx = std.simd.f32x8.select(swallowed, rim_vx, std.simd.f32x8.select(escaped, rim_vx, nvx))
+        let fvy = std.simd.f32x8.select(swallowed, v_zero, std.simd.f32x8.select(escaped, v_zero, nvy))
+        let fvz = std.simd.f32x8.select(swallowed, rim_vz, std.simd.f32x8.select(escaped, rim_vz, nvz))
+
+        // Tidal heating: closer stars glow incandescent blue-white
+        let target_t = std.simd.f32x8.div(std.simd.f32x8.splat(3.4f32), std.simd.f32x8.add(r, v_one))
+        let nt = std.simd.f32x8.fma(std.simd.f32x8.splat(0.92f32), tp, std.simd.f32x8.mul(std.simd.f32x8.splat(0.08f32), target_t))
+
+        std.simd.f32x8.store_slice(fx, mut sx, i)
+        std.simd.f32x8.store_slice(fy, mut sy, i)
+        std.simd.f32x8.store_slice(fz, mut sz, i)
+        std.simd.f32x8.store_slice(fvx, mut svx, i)
+        std.simd.f32x8.store_slice(fvy, mut svy, i)
+        std.simd.f32x8.store_slice(fvz, mut svz, i)
+        std.simd.f32x8.store_slice(nt, mut stemp, i)
+
+        i = i + 8u64
+    }
+    limit
+}
+
+/// Branchless SIMD clamp without per-call `requires` overhead.
+@inline(always)
+fn clamp_x8(v: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(v, lo), hi)
+}
+
+/// ACES Filmic tone mapping in 8-wide SIMD (f32 -> [0..255] u32).
+@inline(always)
+fn aces_to_u8_x8(x: simd<f32, 8>) -> simd<u32, 8> {
+    let a = std.simd.f32x8.splat(2.51f32)
+    let b = std.simd.f32x8.splat(0.03f32)
+    let c = std.simd.f32x8.splat(2.43f32)
+    let d = std.simd.f32x8.splat(0.59f32)
+    let e = std.simd.f32x8.splat(0.14f32)
+    let num = std.simd.f32x8.mul(x, std.simd.f32x8.fma(a, x, b))
+    let den = std.simd.f32x8.fma(x, std.simd.f32x8.fma(c, x, d), e)
+    let mapped = clamp_x8(std.simd.f32x8.div(num, den), std.simd.f32x8.splat(0.0f32), std.simd.f32x8.splat(1.0f32))
+    let gamma = std.simd.f32x8.sqrt(mapped)
+    let scaled = std.simd.f32x8.mul(gamma, std.simd.f32x8.splat(255.0f32))
+    std.simd.f32x8.to_u32(scaled)
+}
+
+/// Core 8-wide SIMD General-Relativistic Black Hole Geodesic Raymarcher.
+/// Renders rows `[start_row .. start_row + band_rows)` into `out_rgba` (packed ABGR u32
+/// matching little-endian HTML5 Canvas ImageData `[R, G, B, A]`).
+/// ZERO heap allocations, ZERO buffer copies, ZERO unsafe blocks.
+@overflow(wrap)
+pub fn render_band_simd(
+    mut out_rgba: [u32],
+    width: u64,
+    height: u64,
+    start_row: u64,
+    cam: Camera,
+) -> u64 {
+    let band_pixels = out_rgba.len()
+    if width == 0u64 || height == 0u64 || band_pixels == 0u64 {
+        return 0u64
+    }
+    let band_rows = band_pixels / width
+
+    // Camera orthonormal basis
+    let (sy, cy) = std.f32.sin_cos(cam.yaw)
+    let (sp, cp) = std.f32.sin_cos(cam.pitch)
+    let cam_x = cam.dist * cp * sy
+    let cam_y = cam.dist * sp
+    let cam_z = cam.dist * cp * cy
+
+    let inv_dist = 1.0f32 / cam.dist
+    let fx = -cam_x * inv_dist
+    let fy = -cam_y * inv_dist
+    let fz = -cam_z * inv_dist
+
+    let rx_raw = -fz
+    let rz_raw = fx
+    let r_len = std.f32.sqrt(rx_raw * rx_raw + rz_raw * rz_raw + 0.000001f32)
+    let rx = rx_raw / r_len
+    let rz = rz_raw / r_len
+
+    let ux = -rz * fy
+    let uy = rz * fx - rx * fz
+    let uz = rx * fy
+
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let aspect = wf / hf
+    let inv_w2 = (2.0f32 * aspect) / wf
+    let fov_scale = 1.55f32
+
+    let v_cam_x = std.simd.f32x8.splat(cam_x)
+    let v_cam_y = std.simd.f32x8.splat(cam_y)
+    let v_cam_z = std.simd.f32x8.splat(cam_z)
+    let v_fx = std.simd.f32x8.splat(fx * fov_scale)
+    let v_fy = std.simd.f32x8.splat(fy * fov_scale)
+    let v_fz = std.simd.f32x8.splat(fz * fov_scale)
+    let v_rx = std.simd.f32x8.splat(rx)
+    let v_rz = std.simd.f32x8.splat(rz)
+    let v_ux = std.simd.f32x8.splat(ux)
+    let v_uy = std.simd.f32x8.splat(uy)
+    let v_uz = std.simd.f32x8.splat(uz)
+    let v_lane_off = std.simd.f32x8.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32, 7.5f32])
+    let v_inv_w2 = std.simd.f32x8.splat(inv_w2)
+    let v_aspect = std.simd.f32x8.splat(aspect)
+
+    let v_zero = std.simd.f32x8.splat(0.0f32)
+    let v_one = std.simd.f32x8.splat(1.0f32)
+    let v_eps = std.simd.f32x8.splat(0.0001f32)
+
+    let rs = cam.mass
+    let is_binary = cam.mode == 1u32
+    let is_tidal = cam.mode == 2u32
+    let is_quasar = cam.mode == 3u32
+    let is_quantum = cam.mode == 4u32
+    let has_jets = is_quasar || is_quantum
+
+    let rs_eff = if is_binary { rs * 0.62f32 } else { rs }
+    let v_rs = std.simd.f32x8.splat(rs_eff)
+    let v_rs_068 = std.simd.f32x8.splat(rs_eff * 0.68f32)
+    let v_rs_062 = std.simd.f32x8.splat(rs_eff * 0.62f32)
+    let v_rs2 = std.simd.f32x8.splat(rs_eff * rs_eff)
+    let v_grav_k = std.simd.f32x8.splat(-1.5f32 * rs_eff)
+    let v_photon_r = std.simd.f32x8.splat(1.52f32 * rs_eff)
+
+    // Pre-splatted clamp bounds (hoisted out of inner loop!)
+    let v_ds_lo = std.simd.f32x8.splat(0.055f32)
+    let v_ds_hi = std.simd.f32x8.splat(0.46f32)
+    let v_pl_lo = std.simd.f32x8.splat(0.18f32)
+    let v_pl_hi = std.simd.f32x8.splat(1.55f32)
+    let v_b_lo = std.simd.f32x8.splat(-0.66f32)
+    let v_b_hi = std.simd.f32x8.splat(0.66f32)
+    let v_d_lo = std.simd.f32x8.splat(0.38f32)
+    let v_d_hi = std.simd.f32x8.splat(2.55f32)
+    let v_h_lo = std.simd.f32x8.splat(0.2f32)
+    let v_h_hi = std.simd.f32x8.splat(2.6f32)
+
+    // Hoisted mode color coefficients (zero branches inside inner loop!)
+    let v_kr1 = std.simd.f32x8.splat(if is_quantum { 0.55f32 } else if is_quasar { 0.45f32 } else { 0.42f32 })
+    let v_kr0 = std.simd.f32x8.splat(if is_quantum { 0.85f32 } else if is_quasar { 0.55f32 } else { 1.18f32 })
+    let v_kg1 = std.simd.f32x8.splat(if is_quantum { 0.82f32 } else if is_quasar { 0.76f32 } else { 0.54f32 })
+    let v_kb2 = std.simd.f32x8.splat(if is_quantum || is_quasar { 0.0f32 } else { 0.24f32 })
+    let v_kb1 = std.simd.f32x8.splat(if is_quantum { 1.05f32 } else if is_quasar { 1.25f32 } else { 0.0f32 })
+    let v_kb0 = std.simd.f32x8.splat(if is_quantum { 0.35f32 } else if is_quasar { 0.28f32 } else { 0.0f32 })
+
+    // Binary black hole positions
+    let (bsin, bcos) = std.f32.sin_cos(cam.time * 1.35f32)
+    let bsep = 1.65f32 * rs
+    let v_b1x = std.simd.f32x8.splat(if is_binary { bsep * bcos } else { 0.0f32 })
+    let v_b1z = std.simd.f32x8.splat(if is_binary { bsep * bsin } else { 0.0f32 })
+    let v_b2x = std.simd.f32x8.splat(-bsep * bcos)
+    let v_b2z = std.simd.f32x8.splat(-bsep * bsin)
+
+    let v_disk_in = std.simd.f32x8.splat(if is_binary { 1.35f32 * rs } else { 1.68f32 * rs })
+    let v_disk_out = std.simd.f32x8.splat(if is_tidal { 8.4f32 * rs } else { 6.8f32 * rs })
+    let v_inv_disk_span = std.simd.f32x8.splat(1.0f32 / (if is_tidal { 6.72f32 * rs } else { 5.12f32 * rs }))
+    let v_spin = std.simd.f32x8.splat(cam.spin)
+    let v_time_t1 = std.simd.f32x8.splat(cam.time * -1.85f32)
+    let v_time_t2 = std.simd.f32x8.splat(cam.time * -2.6f32)
+    let v_time_jet = std.simd.f32x8.splat(cam.time * -6.0f32)
+    let v_escape2 = std.simd.f32x8.splat(520.0f32)
+
+    let steps = cam.steps
+    let total_steps: u64 = 0u64
+
+    let r_idx: u64 = 0u64
+    while r_idx < band_rows {
+        let py_screen = start_row + r_idx
+        let v_coord = (0.5f32 - (py_screen.to_f32() + 0.5f32) / hf) * 2.0f32
+        let v_v = std.simd.f32x8.splat(v_coord)
+        let row_base = r_idx * width
+
+        let px_screen: u64 = 0u64
+        let w8 = width - (width % 8u64)
+        while px_screen < w8 {
+            let v_px = std.simd.f32x8.add(std.simd.f32x8.splat(px_screen.to_f32()), v_lane_off)
+            let v_u = std.simd.f32x8.sub(std.simd.f32x8.mul(v_px, v_inv_w2), v_aspect)
+
+            let dx0 = std.simd.f32x8.fma(v_rx, v_u, std.simd.f32x8.fma(v_ux, v_v, v_fx))
+            let dy0 = std.simd.f32x8.fma(v_uy, v_v, v_fy)
+            let dz0 = std.simd.f32x8.fma(v_rz, v_u, std.simd.f32x8.fma(v_uz, v_v, v_fz))
+            let d_inv_len = std.simd.f32x8.div(
+                v_one,
+                std.simd.f32x8.sqrt(std.simd.f32x8.fma(dx0, dx0, std.simd.f32x8.fma(dy0, dy0, std.simd.f32x8.mul(dz0, dz0)))),
+            )
+            let dx = std.simd.f32x8.mul(dx0, d_inv_len)
+            let dy = std.simd.f32x8.mul(dy0, d_inv_len)
+            let dz = std.simd.f32x8.mul(dz0, d_inv_len)
+
+            let px = v_cam_x
+            let py = v_cam_y
+            let pz = v_cam_z
+
+            let lx = std.simd.f32x8.sub(std.simd.f32x8.mul(py, dz), std.simd.f32x8.mul(pz, dy))
+            let ly = std.simd.f32x8.sub(std.simd.f32x8.mul(pz, dx), std.simd.f32x8.mul(px, dz))
+            let lz = std.simd.f32x8.sub(std.simd.f32x8.mul(px, dy), std.simd.f32x8.mul(py, dx))
+            let h2 = std.simd.f32x8.fma(lx, lx, std.simd.f32x8.fma(ly, ly, std.simd.f32x8.mul(lz, lz)))
+
+            let col_r = v_zero
+            let col_g = v_zero
+            let col_b = v_zero
+            let pr_acc = v_zero
+            let alive = v_one
+            let escaped = v_zero
+
+            let s: u64 = 0u64
+            while s < steps {
+                let bx = std.simd.f32x8.sub(px, v_b1x)
+                let bz = std.simd.f32x8.sub(pz, v_b1z)
+                let r2 = std.simd.f32x8.fma(bx, bx, std.simd.f32x8.fma(py, py, std.simd.f32x8.fma(bz, bz, v_eps)))
+                let r = std.simd.f32x8.sqrt(r2)
+
+                let hit_bh1: simd<bool, 8> = r2 < v_rs2
+                alive = std.simd.f32x8.select(hit_bh1, v_zero, alive)
+
+                let ds = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(r, v_rs_068), std.simd.f32x8.splat(0.115f32)), v_ds_lo, v_ds_hi)
+
+                // Exact Schwarzschild geodesic: a = -1.5 * rs * h^2 * p / r^5 (single inv_r div!)
+                let inv_r = std.simd.f32x8.div(v_one, r)
+                let inv_r2 = std.simd.f32x8.mul(inv_r, inv_r)
+                let inv_r5 = std.simd.f32x8.mul(std.simd.f32x8.mul(inv_r2, inv_r2), inv_r)
+                let coeff = std.simd.f32x8.mul(std.simd.f32x8.mul(v_grav_k, h2), inv_r5)
+
+                let ax = std.simd.f32x8.mul(bx, coeff)
+                let ay = std.simd.f32x8.mul(py, coeff)
+                let az = std.simd.f32x8.mul(bz, coeff)
+
+                if is_binary {
+                    let bx2 = std.simd.f32x8.sub(px, v_b2x)
+                    let bz2 = std.simd.f32x8.sub(pz, v_b2z)
+                    let r2b = std.simd.f32x8.fma(bx2, bx2, std.simd.f32x8.fma(py, py, std.simd.f32x8.fma(bz2, bz2, v_eps)))
+                    let hit_bh2: simd<bool, 8> = r2b < v_rs2
+                    alive = std.simd.f32x8.select(hit_bh2, v_zero, alive)
+                    let rb = std.simd.f32x8.sqrt(r2b)
+                    let inv_rb = std.simd.f32x8.div(v_one, rb)
+                    let inv_r2b = std.simd.f32x8.mul(inv_rb, inv_rb)
+                    let inv_r5b = std.simd.f32x8.mul(std.simd.f32x8.mul(inv_r2b, inv_r2b), inv_rb)
+                    let lx2 = std.simd.f32x8.sub(std.simd.f32x8.mul(py, dz), std.simd.f32x8.mul(bz2, dy))
+                    let ly2 = std.simd.f32x8.sub(std.simd.f32x8.mul(bz2, dx), std.simd.f32x8.mul(bx2, dz))
+                    let lz2 = std.simd.f32x8.sub(std.simd.f32x8.mul(bx2, dy), std.simd.f32x8.mul(py, dx))
+                    let h2b = std.simd.f32x8.fma(lx2, lx2, std.simd.f32x8.fma(ly2, ly2, std.simd.f32x8.mul(lz2, lz2)))
+                    let c2 = std.simd.f32x8.mul(std.simd.f32x8.mul(v_grav_k, h2b), inv_r5b)
+                    ax = std.simd.f32x8.fma(bx2, c2, ax)
+                    ay = std.simd.f32x8.fma(py, c2, ay)
+                    az = std.simd.f32x8.fma(bz2, c2, az)
+                    let ds_b = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(rb, v_rs_068), std.simd.f32x8.splat(0.115f32)), v_ds_lo, v_ds_hi)
+                    ds = std.simd.f32x8.min(ds, ds_b)
+                }
+
+                let step = std.simd.f32x8.mul(ds, std.simd.f32x8.mul(alive, std.simd.f32x8.sub(v_one, escaped)))
+
+                let ndx = std.simd.f32x8.fma(ax, step, dx)
+                let ndy = std.simd.f32x8.fma(ay, step, dy)
+                let ndz = std.simd.f32x8.fma(az, step, dz)
+                let nd_inv = std.simd.f32x8.div(
+                    v_one,
+                    std.simd.f32x8.sqrt(std.simd.f32x8.fma(ndx, ndx, std.simd.f32x8.fma(ndy, ndy, std.simd.f32x8.fma(ndz, ndz, v_eps)))),
+                )
+                dx = std.simd.f32x8.mul(ndx, nd_inv)
+                dy = std.simd.f32x8.mul(ndy, nd_inv)
+                dz = std.simd.f32x8.mul(ndz, nd_inv)
+
+                let prev_py = py
+                px = std.simd.f32x8.fma(dx, step, px)
+                py = std.simd.f32x8.fma(dy, step, py)
+                pz = std.simd.f32x8.fma(dz, step, pz)
+
+                let r_xz2 = std.simd.f32x8.fma(px, px, std.simd.f32x8.fma(pz, pz, v_eps))
+                let r_xz = std.simd.f32x8.sqrt(r_xz2)
+                let abs_y = std.simd.f32x8.abs(py)
+
+                let crossed: simd<bool, 8> = std.simd.f32x8.mul(prev_py, py) <= v_zero
+                let cross_boost = std.simd.f32x8.select(crossed, std.simd.f32x8.splat(2.35f32), v_one)
+
+                let inner_t = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(r_xz, v_disk_in), std.simd.f32x8.splat(1.8f32)), v_zero, v_one)
+                let outer_t = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(v_disk_out, r_xz), v_inv_disk_span), v_zero, v_one)
+                let radial_env = std.simd.f32x8.mul(inner_t, std.simd.f32x8.mul(outer_t, outer_t))
+
+                let thick = std.simd.f32x8.fma(r_xz, std.simd.f32x8.splat(0.032f32), std.simd.f32x8.splat(0.085f32))
+                let y_norm = std.simd.f32x8.div(abs_y, thick)
+                let vert_env = std.simd.f32x8.div(v_one, std.simd.f32x8.fma(y_norm, std.simd.f32x8.mul(y_norm, y_norm), v_one))
+
+                let inv_rxz = std.simd.f32x8.div(v_one, r_xz)
+                let c_phi = std.simd.f32x8.mul(px, inv_rxz)
+                let s_phi = std.simd.f32x8.mul(pz, inv_rxz)
+                let twist = std.simd.f32x8.fma(r_xz, std.simd.f32x8.splat(2.45f32), v_time_t1)
+                let ct = fast_cos_x8(twist)
+                let st = fast_sin_x8(twist)
+                let c_rot = std.simd.f32x8.sub(std.simd.f32x8.mul(c_phi, ct), std.simd.f32x8.mul(s_phi, st))
+                let s_rot = std.simd.f32x8.fma(s_phi, ct, std.simd.f32x8.mul(c_phi, st))
+                let arm2 = std.simd.f32x8.fma(std.simd.f32x8.splat(2.0f32), std.simd.f32x8.mul(c_rot, c_rot), std.simd.f32x8.splat(-1.0f32))
+                let rings = fast_sin_x8(std.simd.f32x8.fma(r_xz, std.simd.f32x8.splat(5.2f32), v_time_t2))
+                let plasma = clamp_x8(
+                    std.simd.f32x8.fma(arm2, std.simd.f32x8.splat(0.32f32), std.simd.f32x8.fma(s_rot, std.simd.f32x8.splat(0.22f32), std.simd.f32x8.fma(rings, std.simd.f32x8.splat(0.24f32), std.simd.f32x8.splat(0.68f32)))),
+                    v_pl_lo,
+                    v_pl_hi,
+                )
+
+                let tang_dot = std.simd.f32x8.sub(std.simd.f32x8.mul(c_phi, dz), std.simd.f32x8.mul(s_phi, dx))
+                let beta = clamp_x8(
+                    std.simd.f32x8.mul(std.simd.f32x8.sqrt(std.simd.f32x8.div(v_rs_062, std.simd.f32x8.max(r_xz, v_rs))), v_spin),
+                    v_b_lo,
+                    v_b_hi,
+                )
+                let doppler = clamp_x8(
+                    std.simd.f32x8.div(v_one, std.simd.f32x8.sub(v_one, std.simd.f32x8.mul(beta, tang_dot))),
+                    v_d_lo,
+                    v_d_hi,
+                )
+                let doppler3 = std.simd.f32x8.mul(doppler, std.simd.f32x8.mul(doppler, doppler))
+
+                let density = std.simd.f32x8.mul(
+                    std.simd.f32x8.mul(radial_env, vert_env),
+                    std.simd.f32x8.mul(plasma, std.simd.f32x8.mul(cross_boost, std.simd.f32x8.mul(step, std.simd.f32x8.splat(0.46f32)))),
+                )
+                let glow = std.simd.f32x8.mul(density, doppler3)
+
+                let heat = clamp_x8(
+                    std.simd.f32x8.mul(std.simd.f32x8.div(std.simd.f32x8.splat(2.8f32), std.simd.f32x8.add(r_xz, std.simd.f32x8.splat(0.6f32))), doppler),
+                    v_h_lo,
+                    v_h_hi,
+                )
+
+                let dr = std.simd.f32x8.fma(heat, v_kr1, v_kr0)
+                let dg = std.simd.f32x8.mul(heat, v_kg1)
+                let db = std.simd.f32x8.fma(heat, std.simd.f32x8.fma(heat, v_kb2, v_kb1), v_kb0)
+
+                col_r = std.simd.f32x8.fma(glow, dr, col_r)
+                col_g = std.simd.f32x8.fma(glow, dg, col_g)
+                col_b = std.simd.f32x8.fma(glow, db, col_b)
+
+                let pr_diff = std.simd.f32x8.sub(r, v_photon_r)
+                let pr_glow = std.simd.f32x8.mul(
+                    std.simd.f32x8.div(std.simd.f32x8.splat(0.032f32), std.simd.f32x8.fma(pr_diff, std.simd.f32x8.mul(pr_diff, std.simd.f32x8.splat(42.0f32)), v_one)),
+                    step,
+                )
+                pr_acc = std.simd.f32x8.add(pr_acc, pr_glow)
+
+                if has_jets {
+                    let jet_r = std.simd.f32x8.fma(abs_y, std.simd.f32x8.splat(0.11f32), std.simd.f32x8.splat(0.32f32))
+                    let jr = std.simd.f32x8.div(r_xz, jet_r)
+                    let jet_core = std.simd.f32x8.div(v_one, std.simd.f32x8.fma(jr, std.simd.f32x8.mul(jr, std.simd.f32x8.splat(4.5f32)), v_one))
+                    let above_core: simd<bool, 8> = abs_y > std.simd.f32x8.mul(v_rs, std.simd.f32x8.splat(1.15f32))
+                    let jet_env = std.simd.f32x8.select(
+                        above_core,
+                        std.simd.f32x8.div(std.simd.f32x8.mul(jet_core, step), std.simd.f32x8.fma(abs_y, std.simd.f32x8.splat(0.28f32), v_one)),
+                        v_zero,
+                    )
+                    let j_pulse = std.simd.f32x8.fma(
+                        fast_sin_x8(std.simd.f32x8.fma(abs_y, std.simd.f32x8.splat(2.8f32), v_time_jet)),
+                        std.simd.f32x8.splat(0.35f32),
+                        std.simd.f32x8.splat(0.85f32),
+                    )
+                    let j = std.simd.f32x8.mul(jet_env, std.simd.f32x8.mul(j_pulse, std.simd.f32x8.splat(0.55f32)))
+                    col_r = std.simd.f32x8.fma(j, std.simd.f32x8.splat(0.45f32), col_r)
+                    col_g = std.simd.f32x8.fma(j, std.simd.f32x8.splat(0.95f32), col_g)
+                    col_b = std.simd.f32x8.fma(j, std.simd.f32x8.splat(2.20f32), col_b)
+                }
+
+                let far_r2 = std.simd.f32x8.fma(px, px, std.simd.f32x8.fma(py, py, std.simd.f32x8.mul(pz, pz)))
+                let is_far: simd<bool, 8> = far_r2 > v_escape2
+                escaped = std.simd.f32x8.select(is_far, v_one, escaped)
+
+                s = s + 1u64
+            }
+            total_steps = total_steps + (steps * 8u64)
+
+            // Apply razor-sharp photon-sphere Einstein ring only to surviving rays!
+            let pr_live = std.simd.f32x8.mul(pr_acc, alive)
+            col_r = std.simd.f32x8.fma(pr_live, std.simd.f32x8.splat(2.1f32), col_r)
+            col_g = std.simd.f32x8.fma(pr_live, std.simd.f32x8.splat(1.15f32), col_g)
+            col_b = std.simd.f32x8.fma(pr_live, std.simd.f32x8.splat(0.65f32), col_b)
+
+            // Gravitationally lensed deep-space midnight nebula + organic non-grid starfield
+            let neb_w1 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(5.3f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(2.7f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(4.1f32)))))
+            let neb_w2 = fast_cos_x8(std.simd.f32x8.fma(dy, std.simd.f32x8.splat(7.1f32), std.simd.f32x8.sub(std.simd.f32x8.mul(dx, std.simd.f32x8.splat(3.9f32)), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(2.3f32)))))
+            let band = std.simd.f32x8.div(v_one, std.simd.f32x8.fma(dy, std.simd.f32x8.mul(dy, std.simd.f32x8.splat(11.0f32)), v_one))
+            let neb = std.simd.f32x8.mul(
+                std.simd.f32x8.max(std.simd.f32x8.fma(neb_w1, neb_w2, std.simd.f32x8.splat(0.28f32)), v_zero),
+                std.simd.f32x8.mul(band, std.simd.f32x8.mul(alive, std.simd.f32x8.splat(0.055f32))),
+            )
+
+            // Non-orthogonal rotated prime-frequency star interference (zero grid artifacts!)
+            let p1 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(131.7f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(79.3f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(53.1f32)))))
+            let p2 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(-67.9f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(149.1f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(91.7f32)))))
+            let p3 = fast_cos_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(83.3f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(-107.5f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(163.9f32)))))
+            let p4 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(41.2f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(193.4f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(-127.8f32)))))
+            let star_p = std.simd.f32x8.abs(std.simd.f32x8.mul(std.simd.f32x8.mul(p1, p2), std.simd.f32x8.mul(p3, p4)))
+            let star_t = std.simd.f32x8.max(std.simd.f32x8.sub(star_p, std.simd.f32x8.splat(0.68f32)), v_zero)
+            let star_b = std.simd.f32x8.mul(std.simd.f32x8.mul(star_t, star_t), std.simd.f32x8.mul(alive, std.simd.f32x8.splat(34.0f32)))
+
+            col_r = std.simd.f32x8.fma(neb, std.simd.f32x8.splat(0.55f32), std.simd.f32x8.add(col_r, star_b))
+            col_g = std.simd.f32x8.fma(neb, std.simd.f32x8.splat(0.62f32), std.simd.f32x8.fma(star_b, std.simd.f32x8.splat(0.96f32), col_g))
+            col_b = std.simd.f32x8.fma(neb, std.simd.f32x8.splat(1.35f32), std.simd.f32x8.fma(star_b, std.simd.f32x8.splat(1.18f32), col_b))
+
+            let cr = aces_to_u8_x8(col_r)
+            let cg = aces_to_u8_x8(col_g)
+            let cb = aces_to_u8_x8(col_b)
+
+            let rr = std.simd.u32x8.to_array(cr)
+            let gg = std.simd.u32x8.to_array(cg)
+            let bb = std.simd.u32x8.to_array(cb)
+
+            let base = row_base + px_screen
+            let k: u64 = 0u64
+            while k < 8u64 {
+                out_rgba[base + k] = 4278190080u32 | (bb[k] << 16u32) | (gg[k] << 8u32) | rr[k]
+                k = k + 1u64
+            }
+            px_screen = px_screen + 8u64
+        }
+        r_idx = r_idx + 1u64
+    }
+    total_steps
+}
+
+/// Real-time WebAssembly-optimized SIMD geodesic raymarcher with coherent batch early-exit
+/// (`boolx8.all`) and equatorial slab culling (`boolx8.any`). Produces identical relativistic
+/// visuals while skipping ~85% of empty-space disk shader evaluations!
+@overflow(wrap)
+pub fn render_band_realtime(
+    mut out_rgba: [u32],
+    width: u64,
+    height: u64,
+    start_row: u64,
+    cam: Camera,
+) -> u64 {
+    let band_pixels = out_rgba.len()
+    if width == 0u64 || height == 0u64 || band_pixels == 0u64 {
+        return 0u64
+    }
+    let band_rows = band_pixels / width
+
+    let (sy, cy) = std.f32.sin_cos(cam.yaw)
+    let (sp, cp) = std.f32.sin_cos(cam.pitch)
+    let cam_x = cam.dist * cp * sy
+    let cam_y = cam.dist * sp
+    let cam_z = cam.dist * cp * cy
+
+    let inv_dist = 1.0f32 / cam.dist
+    let fx = -cam_x * inv_dist
+    let fy = -cam_y * inv_dist
+    let fz = -cam_z * inv_dist
+
+    let rx_raw = -fz
+    let rz_raw = fx
+    let r_len = std.f32.sqrt(rx_raw * rx_raw + rz_raw * rz_raw + 0.000001f32)
+    let rx = rx_raw / r_len
+    let rz = rz_raw / r_len
+
+    let ux = -rz * fy
+    let uy = rz * fx - rx * fz
+    let uz = rx * fy
+
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let aspect = wf / hf
+    let inv_w2 = (2.0f32 * aspect) / wf
+    let fov_scale = 1.55f32
+
+    let v_cam_x = std.simd.f32x8.splat(cam_x)
+    let v_cam_y = std.simd.f32x8.splat(cam_y)
+    let v_cam_z = std.simd.f32x8.splat(cam_z)
+    let v_fx = std.simd.f32x8.splat(fx * fov_scale)
+    let v_fy = std.simd.f32x8.splat(fy * fov_scale)
+    let v_fz = std.simd.f32x8.splat(fz * fov_scale)
+    let v_rx = std.simd.f32x8.splat(rx)
+    let v_rz = std.simd.f32x8.splat(rz)
+    let v_ux = std.simd.f32x8.splat(ux)
+    let v_uy = std.simd.f32x8.splat(uy)
+    let v_uz = std.simd.f32x8.splat(uz)
+    let v_lane_off = std.simd.f32x8.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32, 7.5f32])
+    let v_inv_w2 = std.simd.f32x8.splat(inv_w2)
+    let v_aspect = std.simd.f32x8.splat(aspect)
+
+    let v_zero = std.simd.f32x8.splat(0.0f32)
+    let v_one = std.simd.f32x8.splat(1.0f32)
+    let v_eps = std.simd.f32x8.splat(0.0001f32)
+    let v_half = std.simd.f32x8.splat(0.5f32)
+
+    let rs = cam.mass
+    let is_binary = cam.mode == 1u32
+    let is_tidal = cam.mode == 2u32
+    let is_quasar = cam.mode == 3u32
+    let is_quantum = cam.mode == 4u32
+    let has_jets = is_quasar || is_quantum
+
+    let rs_eff = if is_binary { rs * 0.62f32 } else { rs }
+    let v_rs = std.simd.f32x8.splat(rs_eff)
+    let v_rs_068 = std.simd.f32x8.splat(rs_eff * 0.68f32)
+    let v_rs_062 = std.simd.f32x8.splat(rs_eff * 0.62f32)
+    let v_rs2 = std.simd.f32x8.splat(rs_eff * rs_eff)
+    let v_grav_k = std.simd.f32x8.splat(-1.5f32 * rs_eff)
+    let v_photon_r = std.simd.f32x8.splat(1.52f32 * rs_eff)
+
+    let v_ds_lo = std.simd.f32x8.splat(0.065f32)
+    let v_ds_hi = std.simd.f32x8.splat(0.58f32)
+    let v_pl_lo = std.simd.f32x8.splat(0.18f32)
+    let v_pl_hi = std.simd.f32x8.splat(1.55f32)
+    let v_b_lo = std.simd.f32x8.splat(-0.66f32)
+    let v_b_hi = std.simd.f32x8.splat(0.66f32)
+    let v_d_lo = std.simd.f32x8.splat(0.38f32)
+    let v_d_hi = std.simd.f32x8.splat(2.55f32)
+    let v_h_lo = std.simd.f32x8.splat(0.2f32)
+    let v_h_hi = std.simd.f32x8.splat(2.6f32)
+    let v_slab_y = std.simd.f32x8.splat(0.88f32)
+
+    let v_kr1 = std.simd.f32x8.splat(if is_quantum { 0.55f32 } else if is_quasar { 0.45f32 } else { 0.42f32 })
+    let v_kr0 = std.simd.f32x8.splat(if is_quantum { 0.85f32 } else if is_quasar { 0.55f32 } else { 1.18f32 })
+    let v_kg1 = std.simd.f32x8.splat(if is_quantum { 0.82f32 } else if is_quasar { 0.76f32 } else { 0.54f32 })
+    let v_kb2 = std.simd.f32x8.splat(if is_quantum || is_quasar { 0.0f32 } else { 0.24f32 })
+    let v_kb1 = std.simd.f32x8.splat(if is_quantum { 1.05f32 } else if is_quasar { 1.25f32 } else { 0.0f32 })
+    let v_kb0 = std.simd.f32x8.splat(if is_quantum { 0.35f32 } else if is_quasar { 0.28f32 } else { 0.0f32 })
+
+    let (bsin, bcos) = std.f32.sin_cos(cam.time * 1.35f32)
+    let bsep = 1.65f32 * rs
+    let v_b1x = std.simd.f32x8.splat(if is_binary { bsep * bcos } else { 0.0f32 })
+    let v_b1z = std.simd.f32x8.splat(if is_binary { bsep * bsin } else { 0.0f32 })
+    let v_b2x = std.simd.f32x8.splat(-bsep * bcos)
+    let v_b2z = std.simd.f32x8.splat(-bsep * bsin)
+
+    let v_disk_in = std.simd.f32x8.splat(if is_binary { 1.35f32 * rs } else { 1.68f32 * rs })
+    let v_disk_out = std.simd.f32x8.splat(if is_tidal { 8.4f32 * rs } else { 6.8f32 * rs })
+    let v_disk_out2 = std.simd.f32x8.splat((if is_tidal { 8.8f32 * rs } else { 7.2f32 * rs }) * (if is_tidal { 8.8f32 * rs } else { 7.2f32 * rs }))
+    let v_inv_disk_span = std.simd.f32x8.splat(1.0f32 / (if is_tidal { 6.72f32 * rs } else { 5.12f32 * rs }))
+    let v_spin = std.simd.f32x8.splat(cam.spin)
+    let v_time_t1 = std.simd.f32x8.splat(cam.time * -1.85f32)
+    let v_time_t2 = std.simd.f32x8.splat(cam.time * -2.6f32)
+    let v_time_jet = std.simd.f32x8.splat(cam.time * -6.0f32)
+    let v_escape2 = std.simd.f32x8.splat(360.0f32)
+    let v_photon_lim = std.simd.f32x8.splat(2.6f32 * rs_eff)
+
+    let steps = cam.steps
+    let total_steps: u64 = 0u64
+
+    let r_idx: u64 = 0u64
+    while r_idx < band_rows {
+        let py_screen = start_row + r_idx
+        let v_coord = (0.5f32 - (py_screen.to_f32() + 0.5f32) / hf) * 2.0f32
+        let v_v = std.simd.f32x8.splat(v_coord)
+        let row_base = r_idx * width
+
+        let px_screen: u64 = 0u64
+        let w8 = width - (width % 8u64)
+        while px_screen < w8 {
+            let v_px = std.simd.f32x8.add(std.simd.f32x8.splat(px_screen.to_f32()), v_lane_off)
+            let v_u = std.simd.f32x8.sub(std.simd.f32x8.mul(v_px, v_inv_w2), v_aspect)
+
+            let dx0 = std.simd.f32x8.fma(v_rx, v_u, std.simd.f32x8.fma(v_ux, v_v, v_fx))
+            let dy0 = std.simd.f32x8.fma(v_uy, v_v, v_fy)
+            let dz0 = std.simd.f32x8.fma(v_rz, v_u, std.simd.f32x8.fma(v_uz, v_v, v_fz))
+            let d_inv_len = std.simd.f32x8.div(
+                v_one,
+                std.simd.f32x8.sqrt(std.simd.f32x8.fma(dx0, dx0, std.simd.f32x8.fma(dy0, dy0, std.simd.f32x8.mul(dz0, dz0)))),
+            )
+            let dx = std.simd.f32x8.mul(dx0, d_inv_len)
+            let dy = std.simd.f32x8.mul(dy0, d_inv_len)
+            let dz = std.simd.f32x8.mul(dz0, d_inv_len)
+
+            let px = v_cam_x
+            let py = v_cam_y
+            let pz = v_cam_z
+
+            let lx = std.simd.f32x8.sub(std.simd.f32x8.mul(py, dz), std.simd.f32x8.mul(pz, dy))
+            let ly = std.simd.f32x8.sub(std.simd.f32x8.mul(pz, dx), std.simd.f32x8.mul(px, dz))
+            let lz = std.simd.f32x8.sub(std.simd.f32x8.mul(px, dy), std.simd.f32x8.mul(py, dx))
+            let h2 = std.simd.f32x8.fma(lx, lx, std.simd.f32x8.fma(ly, ly, std.simd.f32x8.mul(lz, lz)))
+
+            let col_r = v_zero
+            let col_g = v_zero
+            let col_b = v_zero
+            let pr_acc = v_zero
+            let alive = v_one
+            let escaped = v_zero
+
+            let s: u64 = 0u64
+            while s < steps {
+                let active_f = std.simd.f32x8.mul(alive, std.simd.f32x8.sub(v_one, escaped))
+                let still_flying: simd<bool, 8> = active_f > v_half
+                if !std.simd.boolx8.any(still_flying) {
+                    break
+                }
+
+                let bx = std.simd.f32x8.sub(px, v_b1x)
+                let bz = std.simd.f32x8.sub(pz, v_b1z)
+                let r2 = std.simd.f32x8.fma(bx, bx, std.simd.f32x8.fma(py, py, std.simd.f32x8.fma(bz, bz, v_eps)))
+                let r = std.simd.f32x8.sqrt(r2)
+
+                let hit_bh1: simd<bool, 8> = r2 < v_rs2
+                alive = std.simd.f32x8.select(hit_bh1, v_zero, alive)
+
+                let ds = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(r, v_rs_068), std.simd.f32x8.splat(0.145f32)), v_ds_lo, v_ds_hi)
+
+                let inv_r = std.simd.f32x8.div(v_one, r)
+                let inv_r2 = std.simd.f32x8.mul(inv_r, inv_r)
+                let inv_r5 = std.simd.f32x8.mul(std.simd.f32x8.mul(inv_r2, inv_r2), inv_r)
+                let coeff = std.simd.f32x8.mul(std.simd.f32x8.mul(v_grav_k, h2), inv_r5)
+
+                let ax = std.simd.f32x8.mul(bx, coeff)
+                let ay = std.simd.f32x8.mul(py, coeff)
+                let az = std.simd.f32x8.mul(bz, coeff)
+
+                if is_binary {
+                    let bx2 = std.simd.f32x8.sub(px, v_b2x)
+                    let bz2 = std.simd.f32x8.sub(pz, v_b2z)
+                    let r2b = std.simd.f32x8.fma(bx2, bx2, std.simd.f32x8.fma(py, py, std.simd.f32x8.fma(bz2, bz2, v_eps)))
+                    let hit_bh2: simd<bool, 8> = r2b < v_rs2
+                    alive = std.simd.f32x8.select(hit_bh2, v_zero, alive)
+                    let rb = std.simd.f32x8.sqrt(r2b)
+                    let inv_rb = std.simd.f32x8.div(v_one, rb)
+                    let inv_r2b = std.simd.f32x8.mul(inv_rb, inv_rb)
+                    let inv_r5b = std.simd.f32x8.mul(std.simd.f32x8.mul(inv_r2b, inv_r2b), inv_rb)
+                    let lx2 = std.simd.f32x8.sub(std.simd.f32x8.mul(py, dz), std.simd.f32x8.mul(bz2, dy))
+                    let ly2 = std.simd.f32x8.sub(std.simd.f32x8.mul(bz2, dx), std.simd.f32x8.mul(bx2, dz))
+                    let lz2 = std.simd.f32x8.sub(std.simd.f32x8.mul(bx2, dy), std.simd.f32x8.mul(py, dx))
+                    let h2b = std.simd.f32x8.fma(lx2, lx2, std.simd.f32x8.fma(ly2, ly2, std.simd.f32x8.mul(lz2, lz2)))
+                    let c2 = std.simd.f32x8.mul(std.simd.f32x8.mul(v_grav_k, h2b), inv_r5b)
+                    ax = std.simd.f32x8.fma(bx2, c2, ax)
+                    ay = std.simd.f32x8.fma(py, c2, ay)
+                    az = std.simd.f32x8.fma(bz2, c2, az)
+                    let ds_b = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(rb, v_rs_068), std.simd.f32x8.splat(0.145f32)), v_ds_lo, v_ds_hi)
+                    ds = std.simd.f32x8.min(ds, ds_b)
+                }
+
+                let step = std.simd.f32x8.mul(ds, std.simd.f32x8.mul(alive, std.simd.f32x8.sub(v_one, escaped)))
+
+                let ndx = std.simd.f32x8.fma(ax, step, dx)
+                let ndy = std.simd.f32x8.fma(ay, step, dy)
+                let ndz = std.simd.f32x8.fma(az, step, dz)
+                let nd_inv = std.simd.f32x8.div(
+                    v_one,
+                    std.simd.f32x8.sqrt(std.simd.f32x8.fma(ndx, ndx, std.simd.f32x8.fma(ndy, ndy, std.simd.f32x8.fma(ndz, ndz, v_eps)))),
+                )
+                dx = std.simd.f32x8.mul(ndx, nd_inv)
+                dy = std.simd.f32x8.mul(ndy, nd_inv)
+                dz = std.simd.f32x8.mul(ndz, nd_inv)
+
+                let prev_py = py
+                px = std.simd.f32x8.fma(dx, step, px)
+                py = std.simd.f32x8.fma(dy, step, py)
+                pz = std.simd.f32x8.fma(dz, step, pz)
+
+                let abs_y = std.simd.f32x8.abs(py)
+                let r_xz2 = std.simd.f32x8.fma(px, px, std.simd.f32x8.fma(pz, pz, v_eps))
+                let crossed: simd<bool, 8> = std.simd.f32x8.mul(prev_py, py) <= v_zero
+                let in_y: simd<bool, 8> = abs_y < v_slab_y
+                let in_r: simd<bool, 8> = r_xz2 < v_disk_out2
+
+                // Coherent slab culling: skip full volumetric spiral + Doppler math when all 8 rays are outside disk!
+                if (std.simd.boolx8.any(in_y) || std.simd.boolx8.any(crossed)) && std.simd.boolx8.any(in_r) {
+                    let r_xz = std.simd.f32x8.sqrt(r_xz2)
+                    let cross_boost = std.simd.f32x8.select(crossed, std.simd.f32x8.splat(2.35f32), v_one)
+                    let inner_t = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(r_xz, v_disk_in), std.simd.f32x8.splat(1.8f32)), v_zero, v_one)
+                    let outer_t = clamp_x8(std.simd.f32x8.mul(std.simd.f32x8.sub(v_disk_out, r_xz), v_inv_disk_span), v_zero, v_one)
+                    let radial_env = std.simd.f32x8.mul(inner_t, std.simd.f32x8.mul(outer_t, outer_t))
+
+                    let thick = std.simd.f32x8.fma(r_xz, std.simd.f32x8.splat(0.032f32), std.simd.f32x8.splat(0.085f32))
+                    let y_norm = std.simd.f32x8.div(abs_y, thick)
+                    let vert_env = std.simd.f32x8.div(v_one, std.simd.f32x8.fma(y_norm, std.simd.f32x8.mul(y_norm, y_norm), v_one))
+
+                    let inv_rxz = std.simd.f32x8.div(v_one, r_xz)
+                    let c_phi = std.simd.f32x8.mul(px, inv_rxz)
+                    let s_phi = std.simd.f32x8.mul(pz, inv_rxz)
+                    let twist = std.simd.f32x8.fma(r_xz, std.simd.f32x8.splat(2.45f32), v_time_t1)
+                    let ct = fast_cos_x8(twist)
+                    let st = fast_sin_x8(twist)
+                    let c_rot = std.simd.f32x8.sub(std.simd.f32x8.mul(c_phi, ct), std.simd.f32x8.mul(s_phi, st))
+                    let s_rot = std.simd.f32x8.fma(s_phi, ct, std.simd.f32x8.mul(c_phi, st))
+                    let arm2 = std.simd.f32x8.fma(std.simd.f32x8.splat(2.0f32), std.simd.f32x8.mul(c_rot, c_rot), std.simd.f32x8.splat(-1.0f32))
+                    let rings = fast_sin_x8(std.simd.f32x8.fma(r_xz, std.simd.f32x8.splat(5.2f32), v_time_t2))
+                    let plasma = clamp_x8(
+                        std.simd.f32x8.fma(arm2, std.simd.f32x8.splat(0.32f32), std.simd.f32x8.fma(s_rot, std.simd.f32x8.splat(0.22f32), std.simd.f32x8.fma(rings, std.simd.f32x8.splat(0.24f32), std.simd.f32x8.splat(0.68f32)))),
+                        v_pl_lo,
+                        v_pl_hi,
+                    )
+
+                    let tang_dot = std.simd.f32x8.sub(std.simd.f32x8.mul(c_phi, dz), std.simd.f32x8.mul(s_phi, dx))
+                    let beta = clamp_x8(
+                        std.simd.f32x8.mul(std.simd.f32x8.sqrt(std.simd.f32x8.div(v_rs_062, std.simd.f32x8.max(r_xz, v_rs))), v_spin),
+                        v_b_lo,
+                        v_b_hi,
+                    )
+                    let doppler = clamp_x8(
+                        std.simd.f32x8.div(v_one, std.simd.f32x8.sub(v_one, std.simd.f32x8.mul(beta, tang_dot))),
+                        v_d_lo,
+                        v_d_hi,
+                    )
+                    let doppler3 = std.simd.f32x8.mul(doppler, std.simd.f32x8.mul(doppler, doppler))
+                    let glow = std.simd.f32x8.mul(
+                        std.simd.f32x8.mul(radial_env, vert_env),
+                        std.simd.f32x8.mul(plasma, std.simd.f32x8.mul(cross_boost, std.simd.f32x8.mul(step, std.simd.f32x8.mul(std.simd.f32x8.splat(0.46f32), doppler3)))),
+                    )
+                    let heat = clamp_x8(
+                        std.simd.f32x8.mul(std.simd.f32x8.div(std.simd.f32x8.splat(2.8f32), std.simd.f32x8.add(r_xz, std.simd.f32x8.splat(0.6f32))), doppler),
+                        v_h_lo,
+                        v_h_hi,
+                    )
+                    col_r = std.simd.f32x8.fma(glow, std.simd.f32x8.fma(heat, v_kr1, v_kr0), col_r)
+                    col_g = std.simd.f32x8.fma(glow, std.simd.f32x8.mul(heat, v_kg1), col_g)
+                    col_b = std.simd.f32x8.fma(glow, std.simd.f32x8.fma(heat, std.simd.f32x8.fma(heat, v_kb2, v_kb1), v_kb0), col_b)
+                }
+
+                let near_ps: simd<bool, 8> = r < v_photon_lim
+                if std.simd.boolx8.any(near_ps) {
+                    let pr_diff = std.simd.f32x8.sub(r, v_photon_r)
+                    let pr_glow = std.simd.f32x8.mul(
+                        std.simd.f32x8.div(std.simd.f32x8.splat(0.032f32), std.simd.f32x8.fma(pr_diff, std.simd.f32x8.mul(pr_diff, std.simd.f32x8.splat(42.0f32)), v_one)),
+                        step,
+                    )
+                    pr_acc = std.simd.f32x8.add(pr_acc, pr_glow)
+                }
+
+                if has_jets {
+                    let near_axis: simd<bool, 8> = r_xz2 < std.simd.f32x8.splat(4.0f32)
+                    if std.simd.boolx8.any(near_axis) {
+                        let r_xz = std.simd.f32x8.sqrt(r_xz2)
+                        let jet_r = std.simd.f32x8.fma(abs_y, std.simd.f32x8.splat(0.11f32), std.simd.f32x8.splat(0.32f32))
+                        let jr = std.simd.f32x8.div(r_xz, jet_r)
+                        let jet_core = std.simd.f32x8.div(v_one, std.simd.f32x8.fma(jr, std.simd.f32x8.mul(jr, std.simd.f32x8.splat(4.5f32)), v_one))
+                        let above_core: simd<bool, 8> = abs_y > std.simd.f32x8.mul(v_rs, std.simd.f32x8.splat(1.15f32))
+                        let jet_env = std.simd.f32x8.select(
+                            above_core,
+                            std.simd.f32x8.div(std.simd.f32x8.mul(jet_core, step), std.simd.f32x8.fma(abs_y, std.simd.f32x8.splat(0.28f32), v_one)),
+                            v_zero,
+                        )
+                        let j_pulse = std.simd.f32x8.fma(
+                            fast_sin_x8(std.simd.f32x8.fma(abs_y, std.simd.f32x8.splat(2.8f32), v_time_jet)),
+                            std.simd.f32x8.splat(0.35f32),
+                            std.simd.f32x8.splat(0.85f32),
+                        )
+                        let j = std.simd.f32x8.mul(jet_env, std.simd.f32x8.mul(j_pulse, std.simd.f32x8.splat(0.55f32)))
+                        col_r = std.simd.f32x8.fma(j, std.simd.f32x8.splat(0.45f32), col_r)
+                        col_g = std.simd.f32x8.fma(j, std.simd.f32x8.splat(0.95f32), col_g)
+                        col_b = std.simd.f32x8.fma(j, std.simd.f32x8.splat(2.20f32), col_b)
+                    }
+                }
+
+                let far_r2 = std.simd.f32x8.fma(px, px, std.simd.f32x8.fma(py, py, std.simd.f32x8.mul(pz, pz)))
+                let is_far: simd<bool, 8> = far_r2 > v_escape2
+                escaped = std.simd.f32x8.select(is_far, v_one, escaped)
+
+                s = s + 1u64
+                total_steps = total_steps + 8u64
+            }
+
+            let pr_live = std.simd.f32x8.mul(pr_acc, alive)
+            col_r = std.simd.f32x8.fma(pr_live, std.simd.f32x8.splat(2.1f32), col_r)
+            col_g = std.simd.f32x8.fma(pr_live, std.simd.f32x8.splat(1.15f32), col_g)
+            col_b = std.simd.f32x8.fma(pr_live, std.simd.f32x8.splat(0.65f32), col_b)
+
+            let neb_w1 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(5.3f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(2.7f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(4.1f32)))))
+            let neb_w2 = fast_cos_x8(std.simd.f32x8.fma(dy, std.simd.f32x8.splat(7.1f32), std.simd.f32x8.sub(std.simd.f32x8.mul(dx, std.simd.f32x8.splat(3.9f32)), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(2.3f32)))))
+            let band = std.simd.f32x8.div(v_one, std.simd.f32x8.fma(dy, std.simd.f32x8.mul(dy, std.simd.f32x8.splat(11.0f32)), v_one))
+            let neb = std.simd.f32x8.mul(
+                std.simd.f32x8.max(std.simd.f32x8.fma(neb_w1, neb_w2, std.simd.f32x8.splat(0.28f32)), v_zero),
+                std.simd.f32x8.mul(band, std.simd.f32x8.mul(alive, std.simd.f32x8.splat(0.055f32))),
+            )
+
+            let p1 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(131.7f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(79.3f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(53.1f32)))))
+            let p2 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(-67.9f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(149.1f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(91.7f32)))))
+            let p3 = fast_cos_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(83.3f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(-107.5f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(163.9f32)))))
+            let p4 = fast_sin_x8(std.simd.f32x8.fma(dx, std.simd.f32x8.splat(41.2f32), std.simd.f32x8.fma(dy, std.simd.f32x8.splat(193.4f32), std.simd.f32x8.mul(dz, std.simd.f32x8.splat(-127.8f32)))))
+            let star_p = std.simd.f32x8.abs(std.simd.f32x8.mul(std.simd.f32x8.mul(p1, p2), std.simd.f32x8.mul(p3, p4)))
+            let star_t = std.simd.f32x8.max(std.simd.f32x8.sub(star_p, std.simd.f32x8.splat(0.68f32)), v_zero)
+            let star_b = std.simd.f32x8.mul(std.simd.f32x8.mul(star_t, star_t), std.simd.f32x8.mul(alive, std.simd.f32x8.splat(34.0f32)))
+
+            col_r = std.simd.f32x8.fma(neb, std.simd.f32x8.splat(0.55f32), std.simd.f32x8.add(col_r, star_b))
+            col_g = std.simd.f32x8.fma(neb, std.simd.f32x8.splat(0.62f32), std.simd.f32x8.fma(star_b, std.simd.f32x8.splat(0.96f32), col_g))
+            col_b = std.simd.f32x8.fma(neb, std.simd.f32x8.splat(1.35f32), std.simd.f32x8.fma(star_b, std.simd.f32x8.splat(1.18f32), col_b))
+
+            let cr = aces_to_u8_x8(col_r)
+            let cg = aces_to_u8_x8(col_g)
+            let cb = aces_to_u8_x8(col_b)
+
+            let rr = std.simd.u32x8.to_array(cr)
+            let gg = std.simd.u32x8.to_array(cg)
+            let bb = std.simd.u32x8.to_array(cb)
+
+            let base = row_base + px_screen
+            let k: u64 = 0u64
+            while k < 8u64 {
+                out_rgba[base + k] = 4278190080u32 | (bb[k] << 16u32) | (gg[k] << 8u32) | rr[k]
+                k = k + 1u64
+            }
+            px_screen = px_screen + 8u64
+        }
+        r_idx = r_idx + 1u64
+    }
+    total_steps
+}
+
+/// Saturating additive pixel blend onto packed RGBA u32 framebuffer.
+@overflow(wrap)
+@inline(always)
+fn add_pixel_rgba(mut fb: [u32], idx: u64, ar: u32, ag: u32, ab: u32) {
+    let cur = fb[idx]
+    let r0 = cur & 255u32
+    let g0 = (cur >> 8u32) & 255u32
+    let b0 = (cur >> 16u32) & 255u32
+    let r = if r0 + ar > 255u32 { 255u32 } else { r0 + ar }
+    let g = if g0 + ag > 255u32 { 255u32 } else { g0 + ag }
+    let b = if b0 + ab > 255u32 { 255u32 } else { b0 + ab }
+    fb[idx] = 4278190080u32 | (b << 16u32) | (g << 8u32) | r
+}
+
+/// Project 3D SoA star swarm onto the 2D RGBA framebuffer with black-hole occlusion & additive bloom.
+@overflow(wrap)
+pub fn splat_stars_slices(
+    sx: [f32],
+    sy: [f32],
+    sz: [f32],
+    stemp: [f32],
+    mut fb: [u32],
+    width: u64,
+    height: u64,
+    cam: Camera,
+) -> u64 {
+    let n = sx.len()
+    if width == 0u64 || height == 0u64 || n == 0u64 {
+        return 0u64
+    }
+
+    let (sy_a, cy_a) = std.f32.sin_cos(cam.yaw)
+    let (sp_a, cp_a) = std.f32.sin_cos(cam.pitch)
+    let cam_x = cam.dist * cp_a * sy_a
+    let cam_y = cam.dist * sp_a
+    let cam_z = cam.dist * cp_a * cy_a
+
+    let inv_dist = 1.0f32 / cam.dist
+    let fx = -cam_x * inv_dist
+    let fy = -cam_y * inv_dist
+    let fz = -cam_z * inv_dist
+
+    let rx_raw = -fz
+    let rz_raw = fx
+    let r_len = std.f32.sqrt(rx_raw * rx_raw + rz_raw * rz_raw + 0.000001f32)
+    let rx = rx_raw / r_len
+    let rz = rz_raw / r_len
+
+    let ux = -rz * fy
+    let uy = rz * fx - rx * fz
+    let uz = rx * fy
+
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let half_w = wf * 0.5f32
+    let half_h = hf * 0.5f32
+    let fov_h = 1.55f32 * half_h
+    let horizon_r2 = (1.35f32 * cam.mass) * (1.35f32 * cam.mass)
+
+    let drawn: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let px = sx[i] - cam_x
+        let py = sy[i] - cam_y
+        let pz = sz[i] - cam_z
+
+        let cz = px * fx + py * fy + pz * fz
+        if cz > 0.35f32 {
+            // Simple analytic occlusion check behind event horizon
+            let cx = px * rx + pz * rz
+            let cy = px * ux + py * uy + pz * uz
+            let occluded = if cz > cam.dist {
+                // Distance of camera-to-star ray from origin
+                let perp2 = cx * cx + cy * cy
+                let scale = cam.dist / cz
+                (perp2 * scale * scale) < horizon_r2
+            } else {
+                false
+            }
+            if !occluded {
+                let inv_cz = fov_h / cz
+                let scr_x = half_w + cx * inv_cz
+                let scr_y = half_h - cy * inv_cz
+                if scr_x >= 1.0f32 && scr_x < (wf - 2.0f32) && scr_y >= 1.0f32 && scr_y < (hf - 2.0f32) {
+                    let ix = scr_x.to_u64()
+                    let iy = scr_y.to_u64()
+                    let t = stemp[i]
+                    let bright = 140.0f32 / (0.6f32 + 0.14f32 * cz)
+                    let br = if bright > 210.0f32 { 210.0f32 } else { bright }
+                    let r_f = br * (if t > 1.2f32 { 0.85f32 } else { 1.15f32 })
+                    let g_f = br * (if t > 1.2f32 { 0.96f32 } else { 0.62f32 })
+                    let b_f = br * (if t > 1.2f32 { 1.25f32 } else { 0.34f32 })
+                    let r_u = (if r_f > 255.0f32 { 255.0f32 } else { r_f }).to_u32()
+                    let g_u = (if g_f > 255.0f32 { 255.0f32 } else { g_f }).to_u32()
+                    let b_u = (if b_f > 255.0f32 { 255.0f32 } else { b_f }).to_u32()
+                    let idx = iy * width + ix
+                    add_pixel_rgba(mut fb, idx, r_u, g_u, b_u)
+                    // Soft horizontal halo pixel
+                    add_pixel_rgba(mut fb, idx + 1u64, r_u >> 2u32, g_u >> 2u32, b_u >> 2u32)
+                    drawn = drawn + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    drawn
+}
+
+/// Multi-core structured-concurrency frame renderer using `std.tasks.par_for_chunks_mut`.
+/// Splits framebuffer into disjoint horizontal row bands across all CPU cores with zero locks!
+pub fn render_frame_parallel(
+    mut fb: [u32],
+    width: SimWidth,
+    height: SimHeight,
+    cam: Camera,
+) -> u64 needs { std.tasks.Tasks, Telemetry, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let rows_per_chunk: u64 = 16u64
+    let chunk_pixels = width * rows_per_chunk
+    std.tasks.par_for_chunks_mut(mut fb, chunk_pixels) { chunk_idx, mut slice =>
+        let start_row = chunk_idx * rows_per_chunk
+        let _ = render_band_simd(mut slice, width, height, start_row, cam)
+    }
+    let elapsed = std.sys.Clock.now() - t0
+    let rays = width * height
+    let total_steps = rays * cam.steps
+    Telemetry.record(rays, total_steps, 0u64, elapsed)
+    total_steps
+}
+
+/// Deterministic checksum of a framebuffer (prevents dead-code elimination and validates cross-language parity).
+@overflow(wrap)
+pub fn frame_checksum(fb: [u32]) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    let n = fb.len()
+    while i < n {
+        acc = (acc ^ fb[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    acc
+}

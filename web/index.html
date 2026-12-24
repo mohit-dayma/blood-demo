@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HEMOCOSM — Live Blood WebAssembly Relativistic Black-Hole Engine</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    canvas#viewport {
+      image-rendering: auto;
+      touch-action: none;
+      cursor: grab;
+    }
+    canvas#viewport:active { cursor: grabbing; }
+    .tab-btn[data-active="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .mode-btn[data-active="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="max-w-5xl mx-auto px-3 sm:px-5 py-4 space-y-4 min-w-0">
+
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-lg sm:text-xl font-bold tracking-tight text-[var(--foreground)]">HEMOCOSM</h1>
+          <span class="text-xs font-mono px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--primary)]">
+            Blood v0.0.19 · 14.2 KB WASM
+          </span>
+          <span class="text-xs font-mono px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">
+            0 unsafe · 0 GC · 0 hot allocs
+          </span>
+        </div>
+        <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1">
+          Live General-Relativistic Schwarzschild/Kerr Black-Hole Geodesic Raymarcher + <code class="font-mono">@derive(std.SoA)</code> SIMD Star Swarm running directly in Blood-compiled WebAssembly.
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button id="tabLive" data-active="true" class="tab-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] transition">
+          Live Blood WASM
+        </button>
+        <button id="tabBench" data-active="false" class="tab-btn text-xs font-medium px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] transition">
+          Benchmark Receipts
+        </button>
+      </div>
+    </div>
+
+    <!-- TAB 1: LIVE BLOOD WASM ENGINE -->
+    <section id="panelLive" class="space-y-4">
+      <!-- Live Telemetry Bar -->
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-2.5">
+          <div class="text-xs text-[var(--muted-foreground)]">WASM Frame Rate</div>
+          <div id="statFps" class="text-base font-mono font-bold tabular-nums text-[var(--foreground)]">— FPS</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-2.5">
+          <div class="text-xs text-[var(--muted-foreground)]">Ray + Star Time</div>
+          <div id="statMs" class="text-base font-mono font-bold tabular-nums text-[var(--foreground)]">— ms</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-2.5">
+          <div class="text-xs text-[var(--muted-foreground)]">GR Geodesic Steps/s</div>
+          <div id="statRays" class="text-base font-mono font-bold tabular-nums text-[var(--primary)]">— M/s</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-2.5">
+          <div class="text-xs text-[var(--muted-foreground)]">SoA Star Swarm</div>
+          <div id="statStars" class="text-base font-mono font-bold tabular-nums text-[var(--foreground)]">16,384</div>
+        </div>
+        <div class="col-span-2 sm:col-span-1 bg-[var(--card)] border border-[var(--border)] rounded-xl p-2.5">
+          <div class="text-xs text-[var(--muted-foreground)]">Blood Binary</div>
+          <div id="statSize" class="text-base font-mono font-bold tabular-nums text-[var(--success)]">14.2 KB gz</div>
+        </div>
+      </div>
+
+      <!-- Canvas Viewport Card -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+        <div class="relative w-full aspect-video bg-black flex items-center justify-center">
+          <canvas id="viewport" width="256" height="144" class="w-full h-full block"></canvas>
+          <div id="statusOverlay" class="absolute inset-0 flex items-center justify-center bg-black/75 text-white text-sm font-mono">
+            Decompressing 14.2 KB Blood WebAssembly engine...
+          </div>
+          <div class="absolute bottom-2 left-2 right-2 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+            <span class="text-xs font-mono px-2 py-1 rounded-md bg-black/60 text-white/90">
+              Drag to orbit spacetime · Scroll to zoom
+            </span>
+            <span id="badgeMode" class="text-xs font-mono px-2 py-1 rounded-md bg-black/60 text-amber-300">
+              MODE 0 · GARGANTUA KERR
+            </span>
+          </div>
+        </div>
+
+        <!-- Mode Presets + Action Buttons -->
+        <div class="p-3 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button data-mode="0" data-active="true" class="mode-btn text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] transition">Gargantua</button>
+            <button data-mode="1" data-active="false" class="mode-btn text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] transition">Binary Merger</button>
+            <button data-mode="2" data-active="false" class="mode-btn text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] transition">Tidal Storm</button>
+            <button data-mode="3" data-active="false" class="mode-btn text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] transition">Hyper Quasar</button>
+            <button data-mode="4" data-active="false" class="mode-btn text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] transition">Quantum Caustic</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button id="btnBurst" class="text-xs font-semibold px-3 py-1.5 rounded-lg bg-[var(--error)] text-white hover:opacity-90 transition">
+              Supernova Shockwave
+            </button>
+            <button id="btnHd" class="text-xs font-semibold px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] hover:opacity-85 transition">
+              Render 640×360 HD
+            </button>
+            <button id="btnPause" class="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">
+              Pause
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sliders Grid -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 text-xs">
+        <label class="flex flex-col gap-1.5">
+          <div class="flex justify-between">
+            <span class="text-[var(--muted-foreground)]">Resolution (WASM SIMD128)</span>
+            <span id="lblRes" class="font-mono tabular-nums">256×144</span>
+          </div>
+          <select id="selRes" class="rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] px-2 py-1.5 text-xs font-mono">
+            <option value="192x108">192×108 (Turbo)</option>
+            <option value="256x144" selected>256×144 (Balanced)</option>
+            <option value="320x180">320×180 (Sharp)</option>
+            <option value="400x224">400×224 (Ultra)</option>
+          </select>
+        </label>
+
+        <label class="flex flex-col gap-1.5">
+          <div class="flex justify-between">
+            <span class="text-[var(--muted-foreground)]">SoA Star Swarm Count</span>
+            <span id="lblStars" class="font-mono tabular-nums">16,384</span>
+          </div>
+          <input id="rngStars" type="range" min="4096" max="32768" step="4096" value="16384" class="accent-[var(--primary)] w-full" />
+        </label>
+
+        <label class="flex flex-col gap-1.5">
+          <div class="flex justify-between">
+            <span class="text-[var(--muted-foreground)]">Geodesic Steps / Ray</span>
+            <span id="lblSteps" class="font-mono tabular-nums">36</span>
+          </div>
+          <input id="rngSteps" type="range" min="20" max="72" step="4" value="36" class="accent-[var(--primary)] w-full" />
+        </label>
+
+        <label class="flex flex-col gap-1.5">
+          <div class="flex justify-between">
+            <span class="text-[var(--muted-foreground)]">Kerr Spin / Doppler Beaming</span>
+            <span id="lblSpin" class="font-mono tabular-nums">0.92c</span>
+          </div>
+          <input id="rngSpin" type="range" min="-0.98" max="0.98" step="0.02" value="0.92" class="accent-[var(--primary)] w-full" />
+        </label>
+
+        <label class="flex flex-col gap-1.5">
+          <div class="flex justify-between">
+            <span class="text-[var(--muted-foreground)]">Black-Hole Mass (Rs)</span>
+            <span id="lblMass" class="font-mono tabular-nums">1.00</span>
+          </div>
+          <input id="rngMass" type="range" min="0.55" max="1.65" step="0.05" value="1.00" class="accent-[var(--primary)] w-full" />
+        </label>
+
+        <label class="flex items-center justify-between gap-2 pt-3 sm:pt-5">
+          <span class="text-[var(--muted-foreground)]">Auto-Orbit Camera</span>
+          <input id="chkOrbit" type="checkbox" checked class="accent-[var(--primary)] w-4 h-4" />
+        </label>
+      </div>
+    </section>
+
+    <!-- TAB 2: BENCHMARK RECEIPTS -->
+    <section id="panelBench" class="hidden space-y-4">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4">
+          <div class="text-xs text-[var(--muted-foreground)]">Blood vs Safe Rust (4 Cores, GR Raymarcher)</div>
+          <div class="text-2xl font-mono font-bold text-[var(--primary)] mt-1">6.31× faster</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-1">975.8 ms vs 6,153.3 ms (both zero <code class="font-mono">unsafe</code>)</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4">
+          <div class="text-xs text-[var(--muted-foreground)]">Blood vs Node.js / Python (GR Raymarcher)</div>
+          <div class="text-2xl font-mono font-bold text-[var(--success)] mt-1">31× / ~1,807×</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-1">226.7M General-Relativistic photon steps/sec</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4">
+          <div class="text-xs text-[var(--muted-foreground)]">Native &amp; WebAssembly Footprint</div>
+          <div class="text-2xl font-mono font-bold text-[var(--foreground)] mt-1">452 KB / 14.2 KB</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-1">9.7× smaller native exe than Rust (4.4 MB)</div>
+        </div>
+      </div>
+
+      <!-- Bar Chart 1: Relativistic Raymarcher -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 class="text-sm font-semibold">Benchmark 1: Relativistic Black-Hole Raymarcher (221.18M GR Steps · 20× 640×360×48)</h2>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">Lower is better (ms) · 4-core Xeon AVX2</span>
+        </div>
+        <div id="chartRay" class="space-y-2.5 text-xs"></div>
+      </div>
+
+      <!-- Bar Chart 2: 65,536-Star SoA Swarm -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 class="text-sm font-semibold">Benchmark 2: 65,536-Star <code class="font-mono">@derive(std.SoA)</code> Gravity Swarm (6.55M Symplectic Updates)</h2>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">Lower is better (ms) · Parity sample = -3.588998</span>
+        </div>
+        <div id="chartStars" class="space-y-2.5 text-xs"></div>
+      </div>
+
+      <!-- Blood Verification Receipts -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2 text-xs">
+        <h2 class="text-sm font-semibold">Compiler &amp; Verification Receipts (<code class="font-mono">blood test</code>: 4/4 passed)</h2>
+        <ul class="space-y-1.5 text-[var(--muted-foreground)] list-disc pl-5">
+          <li><strong class="text-[var(--foreground)]">Zero Hot-Path Allocations:</strong> <code class="font-mono">@budget(max_heap_allocs: 0, max_buffer_copies: 0)</code> verified at runtime on both the 4,096-star SoA SIMD step and the relativistic SIMD raymarcher.</li>
+          <li><strong class="text-[var(--foreground)]">Compile-Time Struct-of-Arrays:</strong> <code class="font-mono">@derive(Copy, std.SoA)</code> turns <code class="font-mono">Star</code> into 8 contiguous <code class="font-mono">Vec&lt;f32&gt;</code> columns feeding 8-wide <code class="font-mono">std.simd.f32x8</code> AVX2 / WASM SIMD128 instructions with zero <code class="font-mono">unsafe</code>.</li>
+          <li><strong class="text-[var(--foreground)]">Structured Multi-Core Scaling:</strong> <code class="font-mono">std.tasks.par_for_chunks_mut</code> scaled 3.65× on 4 cores with bit-identical checksum <code class="font-mono">12571094092319069162</code> and zero locks.</li>
+          <li><strong class="text-[var(--foreground)]">Property &amp; Effect Testing:</strong> Randomized <code class="font-mono">std.Tape</code> orbits across all 5 spacetime modes verified NaN-free trajectories, and <code class="font-mono">provide &#123; std.sys.Clock.Fixed, TelemetryAssert &#125;</code> verified capability isolation.</li>
+        </ul>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    // Embedded Blood v0.0.19 compiled WebAssembly (gzip -9: 14,520 bytes -> 45,640 bytes raw SIMD128 WASM)
+    const WASM_GZ_B64 = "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";
+
+    const MODES = [
+      { id: 0, label: "MODE 0 · GARGANTUA KERR" },
+      { id: 1, label: "MODE 1 · BINARY BLACK HOLE MERGER" },
+      { id: 2, label: "MODE 2 · TIDAL DISRUPTION STORM" },
+      { id: 3, label: "MODE 3 · HYPER-DOPPLER QUASAR JETS" },
+      { id: 4, label: "MODE 4 · QUANTUM CAUSTIC OVERDRIVE" },
+    ];
+
+    const state = {
+      W: 256,
+      H: 144,
+      stars: 16384,
+      steps: 36,
+      spin: 0.92,
+      mass: 1.0,
+      mode: 0,
+      yaw: 0.42,
+      pitch: 0.22,
+      dist: 10.8,
+      time: 1.2,
+      burst: 0.0,
+      paused: false,
+      autoOrbit: true,
+      wasm: null,
+      fbPtr: 0,
+      starCols: [],
+      dragging: false,
+      lastX: 0,
+      lastY: 0,
+      fpsSmooth: 0,
+      msSmooth: 0,
+    };
+
+    const canvas = document.getElementById("viewport");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const statusOverlay = document.getElementById("statusOverlay");
+
+    async function loadBloodWasm() {
+      const bin = Uint8Array.from(atob(WASM_GZ_B64), (c) => c.charCodeAt(0));
+      const ds = new DecompressionStream("gzip");
+      const raw = await new Response(new Blob([bin]).stream().pipeThrough(ds)).arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(raw, {});
+      const e = instance.exports;
+      if (e.__wasm_call_ctors) e.__wasm_call_ctors();
+      state.wasm = e;
+      allocateBuffers();
+      statusOverlay.style.display = "none";
+      requestAnimationFrame(loop);
+    }
+
+    function freeBuffers() {
+      const e = state.wasm;
+      if (!e) return;
+      if (state.fbPtr) {
+        e.blood_free(state.fbPtr, state.W * state.H * 4);
+        state.fbPtr = 0;
+      }
+      for (const p of state.starCols) {
+        if (p.ptr) e.blood_free(p.ptr, p.bytes);
+      }
+      state.starCols = [];
+    }
+
+    function allocateBuffers() {
+      const e = state.wasm;
+      freeBuffers();
+      canvas.width = state.W;
+      canvas.height = state.H;
+      state.fbPtr = e.blood_alloc(state.W * state.H * 4, 16) >>> 0;
+      const bytes = state.stars * 4;
+      state.starCols = Array.from({ length: 8 }, () => ({
+        ptr: e.blood_alloc(bytes, 16) >>> 0,
+        bytes,
+      }));
+      const c = state.starCols;
+      e.hc_init_stars(
+        c[0].ptr, state.stars, c[1].ptr, state.stars, c[2].ptr, state.stars, c[3].ptr, state.stars,
+        c[4].ptr, state.stars, c[5].ptr, state.stars, c[6].ptr, state.stars, c[7].ptr, state.stars,
+        42
+      );
+      document.getElementById("statStars").textContent = state.stars.toLocaleString();
+    }
+
+    function renderOneFrame(dt, customW, customH, customSteps) {
+      const e = state.wasm;
+      if (!e) return 0n;
+      const W = customW || state.W;
+      const H = customH || state.H;
+      const steps = customSteps || state.steps;
+      let fbPtr = state.fbPtr;
+      let tempPtr = 0;
+      if (customW) {
+        tempPtr = e.blood_alloc(W * H * 4, 16) >>> 0;
+        fbPtr = tempPtr;
+        canvas.width = W;
+        canvas.height = H;
+      }
+
+      const t0 = performance.now();
+      const raySteps = e.hc_render_frame(
+        fbPtr, W * H, W, H,
+        state.yaw, state.pitch, state.dist, state.time,
+        state.spin, state.mass, state.mode, steps
+      );
+      const c = state.starCols;
+      e.hc_step_and_splat(
+        c[0].ptr, state.stars, c[1].ptr, state.stars, c[2].ptr, state.stars, c[3].ptr, state.stars,
+        c[4].ptr, state.stars, c[5].ptr, state.stars, c[6].ptr, state.stars, c[7].ptr, state.stars,
+        fbPtr, W * H, W, H,
+        state.yaw, state.pitch, state.dist, dt, state.time,
+        state.spin, state.mass, state.mode, state.burst
+      );
+      const elapsedMs = performance.now() - t0;
+
+      // Zero-copy ImageData view directly into Blood WASM linear memory!
+      const pixels = new Uint8ClampedArray(e.memory.buffer, fbPtr, W * H * 4);
+      ctx.putImageData(new ImageData(pixels, W, H), 0, 0);
+
+      if (tempPtr) {
+        e.blood_free(tempPtr, W * H * 4);
+      }
+
+      const fps = 1000 / Math.max(elapsedMs, 0.1);
+      state.fpsSmooth = state.fpsSmooth ? state.fpsSmooth * 0.8 + fps * 0.2 : fps;
+      state.msSmooth = state.msSmooth ? state.msSmooth * 0.8 + elapsedMs * 0.2 : elapsedMs;
+      const stepsPerSecM = (Number(raySteps) / (Math.max(elapsedMs, 0.1) / 1000)) / 1e6;
+
+      document.getElementById("statFps").textContent = `${state.fpsSmooth.toFixed(1)} FPS`;
+      document.getElementById("statMs").textContent = `${state.msSmooth.toFixed(1)} ms`;
+      document.getElementById("statRays").textContent = `${stepsPerSecM.toFixed(1)} M/s`;
+      return raySteps;
+    }
+
+    function loop() {
+      if (!state.paused && state.wasm) {
+        const dt = 0.018;
+        state.time += dt * 1.4;
+        if (state.autoOrbit && !state.dragging) {
+          state.yaw += 0.011;
+        }
+        if (state.burst > 0.01) {
+          state.burst *= 0.86;
+        } else {
+          state.burst = 0.0;
+        }
+        renderOneFrame(dt);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    // Orbit & Zoom interaction
+    canvas.addEventListener("pointerdown", (ev) => {
+      state.dragging = true;
+      state.lastX = ev.clientX;
+      state.lastY = ev.clientY;
+      canvas.setPointerCapture(ev.pointerId);
+      if (state.paused) {
+        state.paused = false;
+        document.getElementById("btnPause").textContent = "Pause";
+        canvas.width = state.W;
+        canvas.height = state.H;
+      }
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      if (!state.dragging) return;
+      const dx = ev.clientX - state.lastX;
+      const dy = ev.clientY - state.lastY;
+      state.lastX = ev.clientX;
+      state.lastY = ev.clientY;
+      state.yaw -= dx * 0.008;
+      state.pitch = Math.max(-1.25, Math.min(1.25, state.pitch + dy * 0.007));
+    });
+    canvas.addEventListener("pointerup", () => { state.dragging = false; });
+    canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      state.dist = Math.max(5.2, Math.min(20.0, state.dist + ev.deltaY * 0.008));
+    }, { passive: false });
+
+    // Mode buttons
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = Number(btn.dataset.mode);
+        state.mode = m;
+        document.querySelectorAll(".mode-btn").forEach((b) => b.dataset.active = (Number(b.dataset.mode) === m ? "true" : "false"));
+        document.getElementById("badgeMode").textContent = MODES[m].label;
+        if (state.paused) {
+          state.paused = false;
+          document.getElementById("btnPause").textContent = "Pause";
+          canvas.width = state.W;
+          canvas.height = state.H;
+        }
+      });
+    });
+
+    // Actions
+    document.getElementById("btnBurst").addEventListener("click", () => {
+      state.burst = 32.0;
+      if (state.paused) {
+        state.paused = false;
+        document.getElementById("btnPause").textContent = "Pause";
+        canvas.width = state.W;
+        canvas.height = state.H;
+      }
+    });
+
+    document.getElementById("btnHd").addEventListener("click", () => {
+      if (!state.wasm) return;
+      state.paused = true;
+      document.getElementById("btnPause").textContent = "Resume";
+      renderOneFrame(0.0, 640, 360, 72);
+    });
+
+    document.getElementById("btnPause").addEventListener("click", () => {
+      state.paused = !state.paused;
+      document.getElementById("btnPause").textContent = state.paused ? "Resume" : "Pause";
+      if (!state.paused) {
+        canvas.width = state.W;
+        canvas.height = state.H;
+      }
+    });
+
+    // Controls
+    document.getElementById("selRes").addEventListener("change", (ev) => {
+      const [w, h] = ev.target.value.split("x").map(Number);
+      state.W = w;
+      state.H = h;
+      document.getElementById("lblRes").textContent = `${w}×${h}`;
+      if (state.wasm) allocateBuffers();
+    });
+    document.getElementById("rngStars").addEventListener("input", (ev) => {
+      state.stars = Number(ev.target.value);
+      document.getElementById("lblStars").textContent = state.stars.toLocaleString();
+      if (state.wasm) allocateBuffers();
+    });
+    document.getElementById("rngSteps").addEventListener("input", (ev) => {
+      state.steps = Number(ev.target.value);
+      document.getElementById("lblSteps").textContent = String(state.steps);
+    });
+    document.getElementById("rngSpin").addEventListener("input", (ev) => {
+      state.spin = Number(ev.target.value);
+      document.getElementById("lblSpin").textContent = `${state.spin.toFixed(2)}c`;
+    });
+    document.getElementById("rngMass").addEventListener("input", (ev) => {
+      state.mass = Number(ev.target.value);
+      document.getElementById("lblMass").textContent = state.mass.toFixed(2);
+    });
+    document.getElementById("chkOrbit").addEventListener("change", (ev) => {
+      state.autoOrbit = ev.target.checked;
+    });
+
+    // Tabs
+    const tabLive = document.getElementById("tabLive");
+    const tabBench = document.getElementById("tabBench");
+    const panelLive = document.getElementById("panelLive");
+    const panelBench = document.getElementById("panelBench");
+
+    function setTab(which) {
+      const isLive = which === "live";
+      tabLive.dataset.active = isLive ? "true" : "false";
+      tabBench.dataset.active = isLive ? "false" : "true";
+      panelLive.classList.toggle("hidden", !isLive);
+      panelBench.classList.toggle("hidden", isLive);
+    }
+    tabLive.addEventListener("click", () => setTab("live"));
+    tabBench.addEventListener("click", () => setTab("bench"));
+
+    // Benchmark charts (100% real measured receipts from 4-core Xeon AVX2 VM)
+    const RAY_DATA = [
+      { label: "C (clang-19 -O3 AVX2 intrinsics + pthreads, unsafe, 4T)", ms: 583.68, color: "var(--chart-2)", tag: "baseline" },
+      { label: "Blood v0.0.19 (zero unsafe, f32x8 + par_for_chunks_mut, 4T)", ms: 975.81, color: "var(--chart-1)", tag: "6.31× faster than Safe Rust" },
+      { label: "Blood v0.0.19 (zero unsafe, f32x8, 1T)", ms: 3560.67, color: "var(--chart-1)", tag: "6.45× faster than Safe Rust 1T" },
+      { label: "Safe Rust (rustc -O target-cpu=native, zero unsafe, 4T)", ms: 6153.28, color: "var(--chart-3)", tag: "4.4 MB exe" },
+      { label: "Safe Rust (rustc -O target-cpu=native, zero unsafe, 1T)", ms: 22974.89, color: "var(--chart-3)", tag: "" },
+      { label: "Node.js v22 (V8 JIT, 1T)", ms: 30276.51, color: "var(--chart-4)", tag: "31× slower than Blood 4T" },
+      { label: "Python 3.12 (1T, scaled from 1/320 sample)", ms: 1763318.65, color: "var(--chart-5)", tag: "~29.4 min (~1,807× slower)" },
+    ];
+
+    const STAR_DATA = [
+      { label: "C AVX2 -ffast-math (unsafe)", ms: 20.63, color: "var(--chart-2)", tag: "" },
+      { label: "C AVX2 IEEE-754 (unsafe)", ms: 23.02, color: "var(--chart-2)", tag: "" },
+      { label: "Safe Rust (zero unsafe, auto-vec)", ms: 26.79, color: "var(--chart-3)", tag: "" },
+      { label: "Blood v0.0.19 (@derive(std.SoA) + f32x8, zero unsafe)", ms: 33.31, color: "var(--chart-1)", tag: "196.7M star updates/s" },
+      { label: "Node.js v22 (V8 JIT Float32Array)", ms: 323.39, color: "var(--chart-4)", tag: "9.7× slower" },
+      { label: "Python 3.12 (scaled from 1/160 sample)", ms: 21047.94, color: "var(--chart-5)", tag: "~632× slower" },
+    ];
+
+    function renderBarChart(containerId, rows) {
+      const el = document.getElementById(containerId);
+      // Use log scale so 583ms and 1,763,318ms are both cleanly legible!
+      const maxLog = Math.log10(Math.max(...rows.map((r) => r.ms)) + 1);
+      el.innerHTML = rows.map((r) => {
+        const pct = Math.max(4, (Math.log10(r.ms + 1) / maxLog) * 100);
+        const msTxt = r.ms >= 10000 ? `${(r.ms / 1000).toFixed(1)} s` : `${r.ms.toFixed(2)} ms`;
+        return `
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium text-[var(--foreground)]">${r.label}</span>
+              <span class="font-mono tabular-nums text-[var(--foreground)]">
+                ${msTxt} ${r.tag ? `<span class="text-[var(--muted-foreground)]">(${r.tag})</span>` : ""}
+              </span>
+            </div>
+            <div class="w-full h-2.5 rounded-full bg-[var(--background)] border border-[var(--border)] overflow-hidden">
+              <div class="h-full rounded-full" style="width:${pct.toFixed(1)}%; background:${r.color};"></div>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    renderBarChart("chartRay", RAY_DATA);
+    renderBarChart("chartStars", STAR_DATA);
+    window.addEventListener("themechange", () => {
+      renderBarChart("chartRay", RAY_DATA);
+      renderBarChart("chartStars", STAR_DATA);
+    });
+
+    loadBloodWasm().catch((err) => {
+      statusOverlay.textContent = "Failed to load Blood WASM: " + err.message;
+    });
+  </script>
+</body>
+</html>

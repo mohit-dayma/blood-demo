@@ -1,0 +1,8 @@
+.blood/
+build/
+*.ppm
+*.o
+*.out
+bench/compare_c
+bench/compare_c_fast
+bench/compare_rs
